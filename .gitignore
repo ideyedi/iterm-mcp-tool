@@ -1,5 +1,26 @@
-.venv/
+# Python
 __pycache__/
+*.py[cod]
 *.egg-info/
+build/
 dist/
+
+# uv / virtualenv
+.venv/
+
+# test, lint, type-check caches
 .pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+
+# editors and OS
+.idea/
+.vscode/
+.DS_Store
+
+# local settings and secrets
+.env
+.env.*
+.claude/settings.local.json

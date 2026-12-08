@@ -1,0 +1,127 @@
+# 연동 가이드
+
+iterm-mcp-tool 을 Claude 에 붙이고, 가드를 환경에 맞게 조정하는 방법이다.
+
+## 1. iTerm2 준비
+
+1. **Python API 켜기.** Settings > General > Magic > Enable Python API.
+2. **자동화 권한 허용.** 서버가 처음 연결할 때 macOS 가 "iTerm2 제어" 권한을 묻는다. 허용해야 연결된다.
+3. **셸 통합 설치(권장).** iTerm2 메뉴 > Install Shell Integration. 셸 설정 파일에 한 줄이 추가된다.
+
+셸 통합이 있고 없고의 차이:
+
+| | 셸 통합 있음 | 없음 |
+|---|---|---|
+| 종료 코드 | 받음 | 없음 (`exit_code: null`) |
+| 완료 판단 | 셸의 종료 신호 | 셸이 앞에 나오고 출력이 멈춘 시점 |
+| 짧은 명령 응답 | 즉시 | 약 2초 |
+| SSH 원격 | 원격에도 설치해야 신호가 옴 | 출력 멈춤으로 판단 |
+
+## 2. Claude 에 등록
+
+### Claude Code
+
+```bash
+claude mcp add --scope user iterm -- uvx --from git+https://github.com/ideyedi/iterm-mcp-tool iterm-mcp-tool
+```
+
+레포를 받아 둔 경우에는 그 디렉터리를 가리킨다.
+
+```bash
+claude mcp add --scope user iterm -- uv run --directory /path/to/iterm-mcp-tool iterm-mcp-tool
+```
+
+### Claude Desktop
+
+`~/Library/Application Support/Claude/claude_desktop_config.json` 에 추가한다.
+
+```json
+{
+  "mcpServers": {
+    "iterm": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/ideyedi/iterm-mcp-tool", "iterm-mcp-tool"]
+    }
+  }
+}
+```
+
+`uvx` 를 찾지 못하면 `command` 에 절대 경로(`which uvx` 결과)를 적는다.
+
+### 권한 설정
+
+읽기 도구(`list_sessions`, `read_output`, `wait_for`)는 자동 허용하고, 쓰기 도구(`run_command`, `send_input`, `send_key`)는 매번 묻게 두기를 권한다. 도구의 가드와 클라이언트의 승인은 서로 다른 층이고, 둘 다 있는 편이 안전하다.
+
+## 3. 쓰는 흐름
+
+1. `open_session` 으로 전용 탭을 연다. "Claude" 배지와 탭 색이 붙는다.
+2. `run_command` 로 명령을 실행한다. 결과의 `status` 를 본다.
+   - `completed` — 끝났다. `exit_code` 와 `output` 이 있다.
+   - `running` — 시간 안에 안 끝났다. `wait_for` 로 기다린다.
+   - `waiting_for_input` — 프로그램이 묻고 멈췄다. 사람이 답할지 정한다.
+   - `blocked` — 가드가 막았다. `reason` 에 이유가 있다.
+3. REPL 은 `run_command` 로 띄우고 `send_input` 으로 대화한다.
+
+사용자가 연 탭은 `read_output` 으로 읽을 수만 있다.
+
+## 4. 가드 조정
+
+기본값은 `~/.config/iterm-mcp-tool/policy.toml` 로 덮어쓴다. 적지 않은 키는 기본값이 유지되고, 모르는 키가 있으면 서버가 오류를 낸다.
+
+```toml
+# 보호 대상: 명령이나 세션 컨텍스트에 걸리면 사용자 확인을 거친다
+protected_patterns = ['(?i)(?<![a-z])prod(?![a-z])|production']
+
+# 승인 프롬프트에 답하는 것: "deny"(기본) | "confirm" | "allow"
+approval_prompts = "deny"
+
+# 사용자가 연 세션에도 쓰기 허용 (기본 false)
+write_unowned = false
+```
+
+| 키 | 뜻 |
+|---|---|
+| `deny_patterns` | 절대 입력하지 않는 명령 |
+| `confirm_patterns` | 사용자 확인 뒤에만 입력하는 명령 |
+| `protected_patterns` | 보호 대상 이름 |
+| `read_only_patterns` | 보호 대상이어도 확인 없이 통과하는 조회 명령 |
+| `approval_prompt_patterns` | 승인 프롬프트로 보는 화면 |
+| `secret_prompt_patterns` | 비밀값 프롬프트로 보는 화면 |
+| `context_vars` | 세션에서 읽어 올 사용자 변수 이름 |
+
+전체 키와 기본값은 [`core/policy.py`](../src/iterm_mcp_tool/core/policy.py) 의 `Policy` 에 있다.
+
+사용자 확인은 MCP 의 elicitation 으로 묻는다. 클라이언트가 이를 지원하지 않으면 확인이 필요한 명령은 모두 막힌다.
+
+## 5. 세션 컨텍스트 알려 주기
+
+가드는 명령 글자만으로는 지금 셸이 어느 클러스터·계정을 보고 있는지 모른다. 셸이 iTerm2 사용자 변수로 알려 주면 그 값도 `protected_patterns` 와 대조하고, 결과의 `context` 에 함께 돌려준다.
+
+셸 통합을 불러오는 줄보다 **앞에** 아래 함수를 둔다(zsh 기준).
+
+```zsh
+iterm2_print_user_vars() {
+  iterm2_set_user_var kube_context "$(kubectl config current-context 2>/dev/null)"
+  iterm2_set_user_var aws_profile "${AWS_PROFILE:-}"
+  iterm2_set_user_var git_branch "$(git branch --show-current 2>/dev/null)"
+}
+```
+
+다른 이름의 변수를 쓰려면 `policy.toml` 의 `context_vars` 에 이름을 넣는다.
+
+## 6. 상태와 로그
+
+`~/.local/state/iterm-mcp-tool/` 에 둔다.
+
+- `sessions.json` — 도구가 연 세션과 세션별로 마지막으로 읽은 위치
+- `audit.jsonl` — 입력한 명령과 가드 판정. 비밀값 모양은 가려서 적는다
+
+## 7. 문제 해결
+
+| 증상 | 확인할 것 |
+|---|---|
+| `cannot reach iTerm2` | iTerm2 실행 여부, Python API 설정, 자동화 권한 |
+| `exit_code` 가 항상 `null` | 셸 통합 설치 여부 |
+| `this session ... is read-only` | `open_session` 으로 연 세션에 입력해야 한다 |
+| `the session is busy running ...` | 실행 중인 프로그램이 있다. `wait_for` 로 기다리거나 `send_key` 로 멈춘다 |
+| 확인이 필요한 명령이 전부 막힘 | 클라이언트가 elicitation 을 지원하는지 |

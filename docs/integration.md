@@ -50,7 +50,7 @@ claude mcp add --scope user iterm -- uv run --directory /path/to/iterm-mcp-tool 
 
 ### 권한 설정
 
-읽기 도구(`list_sessions`, `read_output`, `wait_for`)는 자동 허용하고, 쓰기 도구(`run_command`, `send_input`, `send_key`)는 매번 묻게 두기를 권한다. 도구의 가드와 클라이언트의 승인은 서로 다른 층이고, 둘 다 있는 편이 안전하다.
+읽기 도구(`list_sessions`, `read_output`, `wait_for`)는 자동 허용하고, 쓰기 도구(`run_command`, `send_input`, `send_key`, `close_session`)는 매번 묻게 두기를 권한다. 도구의 가드와 클라이언트의 승인은 서로 다른 층이고, 둘 다 있는 편이 안전하다.
 
 ## 3. 쓰는 흐름
 
@@ -61,6 +61,7 @@ claude mcp add --scope user iterm -- uv run --directory /path/to/iterm-mcp-tool 
    - `waiting_for_input` — 프로그램이 묻고 멈췄다. 사람이 답할지 정한다.
    - `blocked` — 가드가 막았다. `reason` 에 이유가 있다.
 3. REPL 은 `run_command` 로 띄우고 `send_input` 으로 대화한다.
+4. 일이 끝나면 `close_session` 으로 탭을 닫는다. 프로그램이 실행 중이면 막히고, `force` 를 주면 그 프로그램째 닫는다. 자기가 연 탭만 닫을 수 있다.
 
 사용자가 연 탭과 다른 클라이언트가 연 탭은 `read_output` 으로 읽을 수만 있다.
 

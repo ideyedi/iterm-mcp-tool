@@ -58,6 +58,10 @@ class FakeBackend:
         self.look = look
         return SessionInfo(**self.info.__dict__)
 
+    async def close_session(self, session_id):
+        self._check(session_id)
+        self.closed = True
+
     async def send_text(self, session_id, text):
         self._check(session_id)
         self.sent.append(text)

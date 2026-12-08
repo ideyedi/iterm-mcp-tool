@@ -169,6 +169,10 @@ class ITermBackend:
         await session.async_set_profile_properties(mark)
         return await self._describe(session)
 
+    async def close_session(self, session_id: str) -> None:
+        session = await self._session(session_id)
+        await session.async_close(force=True)
+
     async def send_text(self, session_id: str, text: str) -> None:
         session = await self._session(session_id)
         await session.async_send_text(text, suppress_broadcast=True)

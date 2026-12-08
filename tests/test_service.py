@@ -168,6 +168,22 @@ async def test_sessions_belong_to_the_client_that_opened_them(tmp_path):
     assert result.status == "blocked" and "another client (codex-mcp-client)" in result.reason
 
 
+async def test_close_only_own_idle_sessions(tmp_path):
+    svc, backend = make(tmp_path, owned=False, write_unowned=True)
+    with pytest.raises(Blocked, match="not opened by this tool"):
+        await svc.close_session("s1")
+    svc.store.set_owned("s1", "codex")
+    svc.client = "claude-code"
+    with pytest.raises(Blocked, match=r"another client \(codex\)"):
+        await svc.close_session("s1")
+    svc.client = "codex"
+    backend.info.job = "vim"
+    with pytest.raises(Blocked, match="running 'vim'"):
+        await svc.close_session("s1")
+    assert (await svc.close_session("s1", force=True))["closed"] and backend.closed
+    assert svc.store.owner("s1") is None
+
+
 def test_look_follows_client_name_and_overrides():
     assert look_for("claude-code").label == "Claude"
     assert look_for("some-new-agent").label == "some-new-agent"

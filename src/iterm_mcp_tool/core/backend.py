@@ -26,6 +26,10 @@ class TerminalBackend(Protocol):
 
     async def create_session(self, name: str, look: Look) -> SessionInfo: ...
 
+    async def close_session(self, session_id: str) -> None:
+        """Close without asking, even when a program is running."""
+        ...
+
     async def send_text(self, session_id: str, text: str) -> None: ...
 
     async def cursor_line(self, session_id: str) -> int:

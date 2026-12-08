@@ -101,6 +101,28 @@ class TerminalService:
         self._audit("open_session", info.session_id, name=name)
         return self._mark(info)
 
+    async def close_session(self, session_id: str, force: bool = False) -> dict[str, Any]:
+        """Close a session this client opened. A running program is only killed with force."""
+        info = await self._info(session_id)
+        if not info.owned:
+            # Never the user's tabs, whatever write_unowned says.
+            reason = (
+                f"this session was opened by another client ({info.owner}); only that client can close it"
+                if info.owner
+                else "this session was not opened by this tool; only sessions it opened can be closed"
+            )
+            self._audit("close_session", session_id, verdict="deny", reason=reason)
+            raise Blocked(reason)
+        if not force and not self.policy.at_shell(info):
+            raise Blocked(
+                f"the session is running '{info.job}'; stop it first, or close with force "
+                "if the user agrees to kill it"
+            )
+        self._audit("close_session", session_id, verdict="allow", force=force, job=info.job)
+        await self.backend.close_session(session_id)
+        self.store.forget(session_id)
+        return {"session_id": session_id, "closed": True}
+
     async def _until_shell_ready(self, info: SessionInfo) -> SessionInfo:
         """Text typed before the shell starts is echoed raw and garbles the first command."""
         started = time.monotonic()

@@ -13,7 +13,7 @@ from . import build_service
 from .core import TerminalError, TerminalService
 
 INSTRUCTIONS = """\
-Controls iTerm2 sessions by id. Call open_session once and run commands there; sessions the \
+Controls iTerm2 sessions by id. Call open_session once and run commands there, and close_session when the work is done; sessions the \
 user opened are read-only. run_command waits for the command to end and returns its exit code \
 and output. When it returns status 'running', call wait_for; when 'waiting_for_input', read the \
 prompt and decide with the user. A 'blocked' result is final: tell the user what was refused \
@@ -85,6 +85,16 @@ async def open_session(ctx: Context, name: str = "") -> Any:
 
     async def run() -> Any:
         return (await service().open_session(name)).to_dict()
+
+    return await _call(ctx, run)
+
+
+@server.tool(annotations=WRITE)
+async def close_session(ctx: Context, session_id: str, force: bool = False) -> Any:
+    """Close a tab this client opened. Refused while a program is running unless force is true, which kills it."""
+
+    async def run() -> Any:
+        return await service().close_session(session_id, force)
 
     return await _call(ctx, run)
 

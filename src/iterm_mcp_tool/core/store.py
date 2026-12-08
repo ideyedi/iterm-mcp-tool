@@ -44,6 +44,11 @@ class StateStore:
         data.setdefault(session_id, {}).update(owned=True, owner=owner)
         self._save(data)
 
+    def forget(self, session_id: str) -> None:
+        data = self._load()
+        if data.pop(session_id, None) is not None:
+            self._save(data)
+
     def cursor(self, session_id: str) -> int | None:
         return self._load().get(session_id, {}).get("cursor")
 

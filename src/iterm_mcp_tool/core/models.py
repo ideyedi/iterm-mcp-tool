@@ -30,6 +30,8 @@ class SessionInfo:
     session_id: str
     name: str = ""
     owned: bool = False
+    # The client that opened the session through this tool; empty for the user's own sessions.
+    owner: str = ""
     cwd: str = ""
     hostname: str = ""
     username: str = ""

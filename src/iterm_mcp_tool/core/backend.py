@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import AbstractAsyncContextManager
 from typing import Literal, Protocol
 
+from .look import Look
 from .models import PromptState, SessionInfo
 
 CommandEvent = tuple[Literal["start", "end"], str | int]
@@ -23,7 +24,7 @@ class TerminalBackend(Protocol):
         """Raise SessionNotFound when the session is gone."""
         ...
 
-    async def create_session(self, name: str) -> SessionInfo: ...
+    async def create_session(self, name: str, look: Look) -> SessionInfo: ...
 
     async def send_text(self, session_id: str, text: str) -> None: ...
 

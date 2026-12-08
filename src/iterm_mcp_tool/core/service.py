@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from .backend import TerminalBackend
+from .look import look_for
 from .models import Blocked, RunResult, SessionInfo
 from .output import clip, filter_lines, strip_trailing_blank
 from .policy import Decision, Policy
@@ -70,6 +71,8 @@ class TerminalService:
     store: StateStore = field(default_factory=StateStore)
     confirm: Confirmer = _refuse
     timing: Timing = field(default_factory=Timing)
+    # Name of the calling client. Sessions belong to the client that opened them.
+    client: str = ""
 
     # -- sessions --------------------------------------------------------
 
@@ -77,17 +80,26 @@ class TerminalService:
         sessions = await self.backend.list_sessions()
         self.store.prune({s.session_id for s in sessions})
         for session in sessions:
-            session.owned = self.store.is_owned(session.session_id)
+            self._mark(session)
         return sessions
 
+    def _audit(self, action: str, session_id: str, **fields: Any) -> None:
+        self.store.audit(action, session_id, client=self.client, **fields)
+
+    def _mark(self, info: SessionInfo) -> SessionInfo:
+        owner = self.store.owner(info.session_id)
+        info.owner = owner or ""
+        # A record or a caller without a client name predates per-client ownership.
+        info.owned = owner is not None and (not owner or not self.client or owner == self.client)
+        return info
+
     async def open_session(self, name: str = "") -> SessionInfo:
-        info = await self.backend.create_session(name)
-        self.store.set_owned(info.session_id)
+        info = await self.backend.create_session(name, look_for(self.client, self.policy.looks))
+        self.store.set_owned(info.session_id, self.client)
         info = await self._until_shell_ready(info)
         self.store.set_cursor(info.session_id, await self.backend.cursor_line(info.session_id))
-        self.store.audit("open_session", info.session_id, name=name)
-        info.owned = True
-        return info
+        self._audit("open_session", info.session_id, name=name)
+        return self._mark(info)
 
     async def _until_shell_ready(self, info: SessionInfo) -> SessionInfo:
         """Text typed before the shell starts is echoed raw and garbles the first command."""
@@ -104,21 +116,19 @@ class TerminalService:
         return info
 
     async def _info(self, session_id: str) -> SessionInfo:
-        info = await self.backend.get_session(session_id)
-        info.owned = self.store.is_owned(session_id)
-        return info
+        return self._mark(await self.backend.get_session(session_id))
 
     # -- guards ----------------------------------------------------------
 
     async def _enforce(self, decision: Decision, action: str, session_id: str, text: str) -> None:
         if decision.verdict == "confirm":
             approved = await self.confirm(f"{decision.reason}\n\nsession: {session_id}\n{action}: {text}")
-            self.store.audit(action, session_id, text=text, verdict="confirm", approved=approved)
+            self._audit(action, session_id, text=text, verdict="confirm", approved=approved)
             if approved:
                 return
             raise Blocked(f"{decision.reason}; the user did not confirm it")
         if decision.verdict == "deny":
-            self.store.audit(action, session_id, text=text, verdict="deny", reason=decision.reason)
+            self._audit(action, session_id, text=text, verdict="deny", reason=decision.reason)
             raise Blocked(decision.reason)
 
     async def _tail(self, session_id: str, lines: int = TAIL_LINES) -> str:
@@ -205,7 +215,7 @@ class TerminalService:
 
         start_line = await self.backend.cursor_line(session_id)
         started = time.monotonic()
-        self.store.audit("run_command", session_id, text=command, verdict="allow", context=context)
+        self._audit("run_command", session_id, text=command, verdict="allow", context=context)
         async with self.backend.command_events(session_id) as events:
             await self.backend.send_text(session_id, command + "\n")
             status, exit_code = await self._await_command(session_id, events, started, timeout_s)
@@ -272,7 +282,7 @@ class TerminalService:
         tail = await self._tail(session_id)
         await self._enforce(self.policy.check_input(text, tail, info), "send_input", session_id, text)
         start_line = await self.backend.cursor_line(session_id)
-        self.store.audit("send_input", session_id, text=text, verdict="allow")
+        self._audit("send_input", session_id, text=text, verdict="allow")
         await self.backend.send_text(session_id, text + ("\n" if enter else ""))
         await asyncio.sleep(self.timing.after_input_s)
         end = await self.backend.cursor_line(session_id)
@@ -290,7 +300,7 @@ class TerminalService:
             # Enter accepts the default answer of a prompt, so it is input.
             tail = await self._tail(session_id)
             await self._enforce(self.policy.check_input("", tail, info), "send_key", session_id, name)
-        self.store.audit("send_key", session_id, text=name, verdict="allow")
+        self._audit("send_key", session_id, text=name, verdict="allow")
         await self.backend.send_text(session_id, KEYS[name])
         await asyncio.sleep(self.timing.after_input_s)
         return {"session_id": session_id, "sent": name, "tail": redact(await self._tail(session_id, 5))}

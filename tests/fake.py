@@ -53,8 +53,9 @@ class FakeBackend:
         self._check(session_id)
         return SessionInfo(**self.info.__dict__)
 
-    async def create_session(self, name):
+    async def create_session(self, name, look):
         self.created += 1
+        self.look = look
         return SessionInfo(**self.info.__dict__)
 
     async def send_text(self, session_id, text):

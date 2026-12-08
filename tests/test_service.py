@@ -1,6 +1,7 @@
 import pytest
 
 from iterm_mcp_tool.core import Policy, StateStore, TerminalService, Timing
+from iterm_mcp_tool.core.look import look_for
 from iterm_mcp_tool.core.models import Blocked
 
 from .fake import FakeBackend, Script
@@ -155,6 +156,25 @@ async def test_open_session_marks_ownership_and_audits(tmp_path):
     await svc.run_command("s1", "export TOKEN=supersecretvalue1", timeout_s=1)
     log = (tmp_path / "audit.jsonl").read_text()
     assert "open_session" in log and "supersecretvalue1" not in log
+
+
+async def test_sessions_belong_to_the_client_that_opened_them(tmp_path):
+    svc, backend = make(tmp_path, owned=False)
+    svc.client = "codex-mcp-client"
+    assert (await svc.open_session("work")).owned and backend.look.label == "Codex"
+    svc.client = "claude-code"
+    assert not (await svc.list_sessions())[0].owned
+    result = await svc.run_command("s1", "ls", timeout_s=1)
+    assert result.status == "blocked" and "another client (codex-mcp-client)" in result.reason
+
+
+def test_look_follows_client_name_and_overrides():
+    assert look_for("claude-code").label == "Claude"
+    assert look_for("some-new-agent").label == "some-new-agent"
+    custom = look_for("gemini-cli", {"gemini": {"color": [1, 2, 3], "icon": "~/g.png"}})
+    assert (custom.label, custom.color, custom.icon) == ("Gemini", (1, 2, 3), "~/g.png")
+    with pytest.raises(ValueError):
+        look_for("gemini-cli", {"gemini": {"colour": [1, 2, 3]}})
 
 
 def test_policy_file_rejects_unknown_keys(tmp_path):

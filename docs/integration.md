@@ -54,7 +54,7 @@ claude mcp add --scope user iterm -- uv run --directory /path/to/iterm-mcp-tool 
 
 ## 3. 쓰는 흐름
 
-1. `open_session` 으로 전용 탭을 연다. "Claude" 배지와 탭 색이 붙는다.
+1. `open_session` 으로 전용 탭을 연다. 클라이언트 이름 배지와 탭 색이 붙는다.
 2. `run_command` 로 명령을 실행한다. 결과의 `status` 를 본다.
    - `completed` — 끝났다. `exit_code` 와 `output` 이 있다.
    - `running` — 시간 안에 안 끝났다. `wait_for` 로 기다린다.
@@ -62,7 +62,20 @@ claude mcp add --scope user iterm -- uv run --directory /path/to/iterm-mcp-tool 
    - `blocked` — 가드가 막았다. `reason` 에 이유가 있다.
 3. REPL 은 `run_command` 로 띄우고 `send_input` 으로 대화한다.
 
-사용자가 연 탭은 `read_output` 으로 읽을 수만 있다.
+사용자가 연 탭과 다른 클라이언트가 연 탭은 `read_output` 으로 읽을 수만 있다.
+
+### 탭 표시
+
+MCP 연결 때 클라이언트가 알려 준 이름으로 누구의 탭인지 표시한다. Claude, Gemini, Codex, Grok, Cursor 는 이름과 색이 정해져 있고, 그 밖의 클라이언트는 이름 그대로 회색으로 표시한다. `policy.toml` 에서 바꾼다. 표 이름은 클라이언트 이름의 일부이고, `icon` 을 주면 탭 아이콘으로 쓴다(배지는 글자만 된다).
+
+```toml
+[looks.codex]
+label = "Codex"
+color = [16, 163, 127]
+icon = "~/Pictures/codex.png"
+```
+
+배지 크기는 탭 하나에만 따로 줄 수 없어서, 처음 탭을 열 때 `~/Library/Application Support/iTerm2/DynamicProfiles/iterm-mcp-tool.json` 에 전용 프로파일을 만든다. 기본 프로파일을 물려받고 배지 크기와 여백만 다르다.
 
 ## 4. 가드 조정
 
@@ -88,6 +101,7 @@ write_unowned = false
 | `approval_prompt_patterns` | 승인 프롬프트로 보는 화면 |
 | `secret_prompt_patterns` | 비밀값 프롬프트로 보는 화면 |
 | `context_vars` | 세션에서 읽어 올 사용자 변수 이름 |
+| `looks` | 클라이언트별 탭 표시 |
 
 전체 키와 기본값은 [`core/policy.py`](../src/iterm_mcp_tool/core/policy.py) 의 `Policy` 에 있다.
 
@@ -122,6 +136,6 @@ iterm2_print_user_vars() {
 |---|---|
 | `cannot reach iTerm2` | iTerm2 실행 여부, Python API 설정, 자동화 권한 |
 | `exit_code` 가 항상 `null` | 셸 통합 설치 여부 |
-| `this session ... is read-only` | `open_session` 으로 연 세션에 입력해야 한다 |
+| `this session ... is read-only` | 이 클라이언트가 `open_session` 으로 연 세션에 입력해야 한다 |
 | `the session is busy running ...` | 실행 중인 프로그램이 있다. `wait_for` 로 기다리거나 `send_key` 로 멈춘다 |
 | 확인이 필요한 명령이 전부 막힘 | 클라이언트가 elicitation 을 지원하는지 |

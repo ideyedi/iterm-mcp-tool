@@ -3,18 +3,36 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import iterm2
 
 from .backend import CommandEvent
+from .look import Look
 from .models import BackendUnavailable, PromptState, SessionInfo, SessionNotFound
 
-BADGE = "Claude"
-NAME_PREFIX = "claude"
-TAB_COLOR = (217, 119, 87)
+# Badge size cannot be set on a single session, so tabs open with a profile of
+# this tool's own. iTerm2 loads it from this folder; it inherits the default profile.
+PROFILE = "iterm-mcp-tool"
+PROFILE_PATH = Path("~/Library/Application Support/iTerm2/DynamicProfiles/iterm-mcp-tool.json").expanduser()
+PROFILE_BODY = {
+    "Profiles": [
+        {
+            "Name": PROFILE,
+            "Guid": "8C2F6C0A-3D55-4B1E-9E0B-6A4D1F2B7C31",
+            # Fractions of the session's width and height; the badge stays in the top right corner.
+            "Badge Max Width": 0.14,
+            "Badge Max Height": 0.05,
+            "Badge Top Margin": 6,
+            "Badge Right Margin": 8,
+        }
+    ]
+}
+PROFILE_LOAD_S = 3.0
 
 _UNAVAILABLE = (
     "cannot reach iTerm2. Start iTerm2, then enable Settings > General > Magic > "
@@ -106,26 +124,49 @@ class ITermBackend:
     async def get_session(self, session_id: str) -> SessionInfo:
         return await self._describe(await self._session(session_id))
 
-    async def create_session(self, name: str) -> SessionInfo:
+    async def _profile(self) -> str | None:
+        """Name of this tool's profile once iTerm2 has loaded it, else None (the default profile is used)."""
+        body = json.dumps(PROFILE_BODY, indent=2)
+        try:
+            if not PROFILE_PATH.is_file() or PROFILE_PATH.read_text() != body:
+                PROFILE_PATH.parent.mkdir(parents=True, exist_ok=True)
+                PROFILE_PATH.write_text(body)
+            deadline = asyncio.get_running_loop().time() + PROFILE_LOAD_S
+            while True:
+                loaded = await iterm2.PartialProfile.async_query(self._connection)
+                if any(profile.name == PROFILE for profile in loaded):
+                    return PROFILE
+                if asyncio.get_running_loop().time() >= deadline:
+                    return None
+                await asyncio.sleep(0.2)
+        except Exception:  # the mark is cosmetic; never fail to open a session over it
+            return None
+
+    async def create_session(self, name: str, look: Look) -> SessionInfo:
         app = await self._ready()
+        profile = await self._profile()
         window = app.current_window
         if window is None:
-            window = await iterm2.Window.async_create(self._connection)
+            window = await iterm2.Window.async_create(self._connection, profile=profile)
             if window is None:
                 raise BackendUnavailable("iTerm2 did not create a window")
             session = window.current_tab.current_session
         else:
             # Keep the user's tab in front; the new one opens behind it.
-            tab = await window.async_create_tab(select=False)
+            tab = await window.async_create_tab(profile=profile, select=False)
             if tab is None:
                 raise BackendUnavailable("iTerm2 did not create a tab")
             session = tab.current_session
-        await session.async_set_name(f"{NAME_PREFIX}: {name}" if name else NAME_PREFIX)
-        look = iterm2.LocalWriteOnlyProfile()
-        look.set_badge_text(BADGE)
-        look.set_tab_color(iterm2.Color(*TAB_COLOR))
-        look.set_use_tab_color(True)
-        await session.async_set_profile_properties(look)
+        prefix = look.label.lower()
+        await session.async_set_name(f"{prefix}: {name}" if name else prefix)
+        mark = iterm2.LocalWriteOnlyProfile()
+        mark.set_badge_text(look.label)
+        mark.set_tab_color(iterm2.Color(*look.color))
+        mark.set_use_tab_color(True)
+        if look.icon:
+            mark.set_icon_mode(iterm2.IconMode.CUSTOM)
+            mark.set_custom_icon_path(str(Path(look.icon).expanduser()))
+        await session.async_set_profile_properties(mark)
         return await self._describe(session)
 
     async def send_text(self, session_id: str, text: str) -> None:

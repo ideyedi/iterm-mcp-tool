@@ -51,9 +51,17 @@ def service() -> TerminalService:
     return _service
 
 
+def _client_name(ctx: Context) -> str:
+    try:
+        return ctx.request_context.session.client_params.client_info.name
+    except Exception:  # no handshake info: the caller stays unnamed
+        return ""
+
+
 async def _call(ctx: Context, coro_factory: Any) -> Any:
     token = _request.set(ctx)
     try:
+        service().client = _client_name(ctx)
         return await coro_factory()
     except TerminalError as exc:
         return {"status": "blocked", "reason": str(exc)}
@@ -73,7 +81,7 @@ async def list_sessions(ctx: Context) -> Any:
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False))
 async def open_session(ctx: Context, name: str = "") -> Any:
-    """Open a new tab for this tool, marked with a badge. Commands can only be typed into sessions opened this way."""
+    """Open a new tab marked with this client's name and colour. Commands can only be typed into sessions this client opened."""
 
     async def run() -> Any:
         return (await service().open_session(name)).to_dict()

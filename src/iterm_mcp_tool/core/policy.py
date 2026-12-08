@@ -100,6 +100,9 @@ class Policy:
         default_factory=lambda: ["kube_context", "aws_profile", "git_branch"]
     )
 
+    # How tabs are marked per client: [looks.<part of the client name>] label, color = [r, g, b], icon.
+    looks: dict[str, dict] = field(default_factory=dict)
+
     @classmethod
     def load(cls, path: Path | None = None) -> Policy:
         path = path or DEFAULT_POLICY_PATH
@@ -136,6 +139,12 @@ class Policy:
     def check_write(self, info: SessionInfo) -> Decision:
         if info.owned or self.write_unowned:
             return ALLOW
+        if info.owner:
+            return Decision(
+                "deny",
+                f"this session was opened by another client ({info.owner}), so it is read-only here; "
+                "open a session and use that one",
+            )
         return Decision(
             "deny",
             "this session was not opened by this tool, so it is read-only; "

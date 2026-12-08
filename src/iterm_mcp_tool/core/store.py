@@ -1,4 +1,4 @@
-"""Small state kept outside the terminal: owned sessions, read cursors, audit log.
+"""Small state kept outside the terminal: sessions opened here and by which client, read cursors, audit log.
 
 State lives in files so a later front end that starts a new process per call
 (a CLI) sees the same ownership and cursors as a long-lived server.
@@ -34,12 +34,14 @@ class StateStore:
         tmp.write_text(json.dumps(data))
         os.replace(tmp, self._path)
 
-    def is_owned(self, session_id: str) -> bool:
-        return bool(self._load().get(session_id, {}).get("owned"))
+    def owner(self, session_id: str) -> str | None:
+        """The client that opened the session, "" when it was not recorded, None when not opened here."""
+        record = self._load().get(session_id, {})
+        return str(record.get("owner", "")) if record.get("owned") else None
 
-    def set_owned(self, session_id: str) -> None:
+    def set_owned(self, session_id: str, owner: str = "") -> None:
         data = self._load()
-        data.setdefault(session_id, {})["owned"] = True
+        data.setdefault(session_id, {}).update(owned=True, owner=owner)
         self._save(data)
 
     def cursor(self, session_id: str) -> int | None:

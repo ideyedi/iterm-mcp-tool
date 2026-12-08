@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 Rgb = tuple[int, int, int]
 
 NEUTRAL: Rgb = (128, 128, 128)
+# Default tab icons drawn by tools/make_icons.py: the client's colour with two letters.
+ASSETS = Path(__file__).parent.parent / "assets"
 
 
 @dataclass(frozen=True)
 class Look:
     label: str
     color: Rgb = NEUTRAL
-    # Path to an image shown as the tab icon; empty leaves the icon alone.
+    # Path to an image shown as the tab icon; empty leaves the icon alone, as does icon = "" in an override.
     icon: str = ""
 
 
@@ -47,5 +50,6 @@ def look_for(client: str, overrides: dict[str, dict[str, Any]] | None = None) ->
 def _known(name: str) -> Look | None:
     for key, look in KNOWN.items():
         if key in name:
-            return look
+            icon = ASSETS / f"{key}.png"
+            return replace(look, icon=str(icon)) if icon.is_file() else look
     return None

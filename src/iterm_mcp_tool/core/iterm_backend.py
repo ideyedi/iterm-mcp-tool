@@ -33,6 +33,8 @@ PROFILE_BODY = {
     ]
 }
 PROFILE_LOAD_S = 3.0
+# The badge sits behind the text, so it is drawn half transparent (0-255).
+BADGE_ALPHA = 128
 
 _UNAVAILABLE = (
     "cannot reach iTerm2. Start iTerm2, then enable Settings > General > Magic > "
@@ -161,6 +163,7 @@ class ITermBackend:
         await session.async_set_name(f"{prefix}: {name}" if name else prefix)
         mark = iterm2.LocalWriteOnlyProfile()
         mark.set_badge_text(look.label)
+        mark.set_badge_color(iterm2.Color(*look.color, BADGE_ALPHA))
         mark.set_tab_color(iterm2.Color(*look.color))
         mark.set_use_tab_color(True)
         if look.icon:

@@ -67,7 +67,7 @@ claude mcp add --scope user iterm -- uv run --directory /path/to/iterm-mcp-tool 
 
 ### 탭 표시
 
-MCP 연결 때 클라이언트가 알려 준 이름으로 누구의 탭인지 표시한다. Claude, Gemini, Codex, Grok, Cursor 는 이름과 색이 정해져 있고, 그 밖의 클라이언트는 이름 그대로 회색으로 표시한다. `policy.toml` 에서 바꾼다. 표 이름은 클라이언트 이름의 일부이고, `icon` 을 주면 탭 아이콘으로 쓴다(배지는 글자만 된다).
+MCP 연결 때 클라이언트가 알려 준 이름으로 누구의 탭인지 표시한다. Claude, Gemini, Codex, Grok, Cursor 는 이름과 색이 정해져 있고, 그 밖의 클라이언트는 이름 그대로 회색으로 표시한다. `policy.toml` 에서 바꾼다. 이 다섯은 탭 아이콘도 붙는다(색 바탕에 이름 앞 두 글자, 각 사 로고는 아니다). 표 이름은 클라이언트 이름의 일부이고, `icon` 에 이미지 경로를 주면 그 이미지를 탭 아이콘으로 쓰며 `icon = ""` 는 아이콘을 뺀다(배지는 글자만 된다).
 
 ```toml
 [looks.codex]

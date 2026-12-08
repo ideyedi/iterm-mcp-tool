@@ -206,6 +206,8 @@ def test_audit_entries_expire_after_keep_days(tmp_path):
 
 def test_look_follows_client_name_and_overrides():
     assert look_for("claude-code").label == "Claude"
+    assert look_for("claude-code").icon.endswith("assets/claude.png")
+    assert look_for("some-new-agent").icon == ""
     assert look_for("some-new-agent").label == "some-new-agent"
     custom = look_for("gemini-cli", {"gemini": {"color": [1, 2, 3], "icon": "~/g.png"}})
     assert (custom.label, custom.color, custom.icon) == ("Gemini", (1, 2, 3), "~/g.png")

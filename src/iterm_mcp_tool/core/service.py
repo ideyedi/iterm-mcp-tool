@@ -1,0 +1,344 @@
+"""Terminal operations with guards, bounded output and an audit trail.
+
+This is the API front ends call. It knows nothing about MCP or argv.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from .backend import TerminalBackend
+from .models import Blocked, RunResult, SessionInfo
+from .output import clip, filter_lines, strip_trailing_blank
+from .policy import Decision, Policy
+from .redact import redact
+from .store import StateStore
+
+Confirmer = Callable[[str], Awaitable[bool]]
+
+KEYS = {
+    "ctrl-c": "\x03",
+    "ctrl-d": "\x04",
+    "ctrl-z": "\x1a",
+    "ctrl-l": "\x0c",
+    "ctrl-u": "\x15",
+    "enter": "\r",
+    "esc": "\x1b",
+    "tab": "\t",
+    "space": " ",
+    "backspace": "\x7f",
+    "up": "\x1b[A",
+    "down": "\x1b[B",
+    "right": "\x1b[C",
+    "left": "\x1b[D",
+    "q": "q",
+}
+
+TAIL_LINES = 12
+
+
+async def _refuse(_message: str) -> bool:
+    return False
+
+
+@dataclass
+class Timing:
+    """Polling intervals; tests shrink them."""
+
+    poll_s: float = 0.25
+    # Without shell integration a command counts as done once the shell is
+    # the foreground job again and the output stopped changing for this long.
+    settle_s: float = 0.6
+    # A running command with no new output for this long is checked for a prompt.
+    stall_s: float = 2.0
+    # How long to wait for shell integration to report the command started.
+    integration_grace_s: float = 1.5
+    after_input_s: float = 0.5
+
+
+@dataclass
+class TerminalService:
+    backend: TerminalBackend
+    policy: Policy = field(default_factory=Policy)
+    store: StateStore = field(default_factory=StateStore)
+    confirm: Confirmer = _refuse
+    timing: Timing = field(default_factory=Timing)
+
+    # -- sessions --------------------------------------------------------
+
+    async def list_sessions(self) -> list[SessionInfo]:
+        sessions = await self.backend.list_sessions()
+        self.store.prune({s.session_id for s in sessions})
+        for session in sessions:
+            session.owned = self.store.is_owned(session.session_id)
+        return sessions
+
+    async def open_session(self, name: str = "") -> SessionInfo:
+        info = await self.backend.create_session(name)
+        self.store.set_owned(info.session_id)
+        self.store.set_cursor(info.session_id, await self.backend.cursor_line(info.session_id))
+        self.store.audit("open_session", info.session_id, name=name)
+        info.owned = True
+        return info
+
+    async def _info(self, session_id: str) -> SessionInfo:
+        info = await self.backend.get_session(session_id)
+        info.owned = self.store.is_owned(session_id)
+        return info
+
+    # -- guards ----------------------------------------------------------
+
+    async def _enforce(self, decision: Decision, action: str, session_id: str, text: str) -> None:
+        if decision.verdict == "confirm":
+            approved = await self.confirm(f"{decision.reason}\n\nsession: {session_id}\n{action}: {text}")
+            self.store.audit(action, session_id, text=text, verdict="confirm", approved=approved)
+            if approved:
+                return
+            raise Blocked(f"{decision.reason}; the user did not confirm it")
+        if decision.verdict == "deny":
+            self.store.audit(action, session_id, text=text, verdict="deny", reason=decision.reason)
+            raise Blocked(decision.reason)
+
+    async def _tail(self, session_id: str, lines: int = TAIL_LINES) -> str:
+        end = await self.backend.cursor_line(session_id)
+        text, _ = await self.backend.read_lines(session_id, max(0, end - lines + 1), end)
+        return "\n".join(text)
+
+    # -- reading ---------------------------------------------------------
+
+    async def _collect(
+        self,
+        session_id: str,
+        first: int,
+        last: int,
+        max_lines: int,
+        pattern: str | None = None,
+    ) -> tuple[str, bool, int]:
+        if last < first:
+            return "", False, 0
+        lines, lost = await self.backend.read_lines(session_id, first, last)
+        lines = filter_lines(strip_trailing_blank(lines), pattern)
+        lines, truncated = clip(lines, max_lines)
+        return redact("\n".join(lines)), truncated, lost
+
+    async def read_output(
+        self,
+        session_id: str,
+        since_last_read: bool = True,
+        max_lines: int = 200,
+        pattern: str | None = None,
+    ) -> dict[str, Any]:
+        info = await self._info(session_id)
+        decision = self.policy.check_read(info)
+        if not decision.allowed:
+            raise Blocked(decision.reason)
+        if info.alternate_screen:
+            screen = strip_trailing_blank(await self.backend.screen(session_id))
+            return {
+                "session_id": session_id,
+                "mode": "screen",
+                "output": redact("\n".join(screen)),
+                "context": self.policy.context_of(info),
+            }
+        end = await self.backend.cursor_line(session_id)
+        cursor = self.store.cursor(session_id) if since_last_read else None
+        first = cursor if cursor is not None else max(0, end - max_lines + 1)
+        text, truncated, lost = await self._collect(session_id, first, end, max_lines, pattern)
+        self.store.set_cursor(session_id, end)
+        return {
+            "session_id": session_id,
+            "mode": "lines",
+            "output": text,
+            "truncated": truncated,
+            "lost_lines": lost,
+            "state": await self.backend.prompt_state(session_id),
+            "context": self.policy.context_of(info),
+        }
+
+    # -- writing ---------------------------------------------------------
+
+    async def run_command(
+        self,
+        session_id: str,
+        command: str,
+        timeout_s: float = 30.0,
+        max_lines: int = 200,
+    ) -> RunResult:
+        """Type a command at the shell prompt and wait until it ends or the timeout passes."""
+        info = await self._info(session_id)
+        context = self.policy.context_of(info)
+        try:
+            await self._enforce(self.policy.check_write(info), "run_command", session_id, command)
+            state = await self.backend.prompt_state(session_id)
+            if state == "running" or (state == "unknown" and not self.policy.at_shell(info)):
+                raise Blocked(
+                    f"the session is busy running '{info.job}'; wait for it, "
+                    "or use send_input / send_key to talk to that program"
+                )
+            await self._enforce(self.policy.check_command(command, info), "run_command", session_id, command)
+        except Blocked as exc:
+            return RunResult("blocked", session_id, reason=str(exc), context=context)
+
+        start_line = await self.backend.cursor_line(session_id)
+        started = time.monotonic()
+        self.store.audit("run_command", session_id, text=command, verdict="allow", context=context)
+        async with self.backend.command_events(session_id) as events:
+            await self.backend.send_text(session_id, command + "\n")
+            status, exit_code = await self._await_command(session_id, events, started, timeout_s)
+        duration = round(time.monotonic() - started, 2)
+
+        end = await self.backend.cursor_line(session_id)
+        # The first line is the prompt with the echoed command; once the command
+        # has ended the last line is the next prompt.
+        last = end - 1 if status == "completed" else end
+        text, truncated, _ = await self._collect(session_id, start_line + 1, last, max_lines)
+        self.store.set_cursor(session_id, end)
+        reason = ""
+        if status == "running":
+            reason = f"still running after {timeout_s:g}s; use wait_for or read_output"
+        elif status == "waiting_for_input":
+            reason = "the program stopped and appears to be waiting for input"
+        return RunResult(status, session_id, exit_code, duration, text, truncated, reason, context)
+
+    async def _await_command(
+        self,
+        session_id: str,
+        events: Any,
+        started: float,
+        timeout_s: float,
+    ) -> tuple[Literal["completed", "running", "waiting_for_input"], int | None]:
+        t = self.timing
+        integrated = False
+        last_end = -1
+        last_change = started
+        while (now := time.monotonic()) - started < timeout_s:
+            event = await events.get(t.poll_s)
+            if event:
+                integrated = True
+                if event[0] == "end":
+                    return "completed", int(event[1])
+                continue
+            end = await self.backend.cursor_line(session_id)
+            if end != last_end:
+                last_end, last_change = end, now
+                continue
+            quiet = now - last_change
+            if not integrated and now - started >= t.integration_grace_s and quiet >= t.settle_s:
+                info = await self.backend.get_session(session_id)
+                if self.policy.at_shell(info):
+                    return "completed", None
+            if quiet >= t.stall_s:
+                info = await self.backend.get_session(session_id)
+                if not self.policy.at_shell(info) and self.policy.waiting_for_input(
+                    await self._tail(session_id)
+                ):
+                    return "waiting_for_input", None
+        return "running", None
+
+    async def send_input(
+        self,
+        session_id: str,
+        text: str,
+        enter: bool = True,
+        max_lines: int = 100,
+    ) -> dict[str, Any]:
+        """Type text into whatever is running in the session (a REPL, a prompt)."""
+        info = await self._info(session_id)
+        await self._enforce(self.policy.check_write(info), "send_input", session_id, text)
+        tail = await self._tail(session_id)
+        await self._enforce(self.policy.check_input(text, tail, info), "send_input", session_id, text)
+        start_line = await self.backend.cursor_line(session_id)
+        self.store.audit("send_input", session_id, text=text, verdict="allow")
+        await self.backend.send_text(session_id, text + ("\n" if enter else ""))
+        await asyncio.sleep(self.timing.after_input_s)
+        end = await self.backend.cursor_line(session_id)
+        out, truncated, _ = await self._collect(session_id, start_line, end, max_lines)
+        self.store.set_cursor(session_id, end)
+        return {"session_id": session_id, "output": out, "truncated": truncated}
+
+    async def send_key(self, session_id: str, key: str) -> dict[str, Any]:
+        name = key.strip().lower()
+        if name not in KEYS:
+            raise Blocked(f"unknown key '{key}'; use one of: {', '.join(sorted(KEYS))}")
+        info = await self._info(session_id)
+        await self._enforce(self.policy.check_write(info), "send_key", session_id, name)
+        if name in {"enter", "space", "tab"}:
+            # Enter accepts the default answer of a prompt, so it is input.
+            tail = await self._tail(session_id)
+            await self._enforce(self.policy.check_input("", tail, info), "send_key", session_id, name)
+        self.store.audit("send_key", session_id, text=name, verdict="allow")
+        await self.backend.send_text(session_id, KEYS[name])
+        await asyncio.sleep(self.timing.after_input_s)
+        return {"session_id": session_id, "sent": name, "tail": redact(await self._tail(session_id, 5))}
+
+    # -- waiting ---------------------------------------------------------
+
+    async def wait_for(
+        self,
+        session_id: str,
+        until: Literal["command_end", "idle", "pattern"] = "command_end",
+        pattern: str | None = None,
+        timeout_s: float = 60.0,
+        idle_s: float = 3.0,
+        max_lines: int = 100,
+    ) -> dict[str, Any]:
+        """Block until the running command ends, the output goes quiet, or a pattern shows up."""
+        info = await self._info(session_id)
+        decision = self.policy.check_read(info)
+        if not decision.allowed:
+            raise Blocked(decision.reason)
+        if until == "pattern" and not pattern:
+            raise Blocked("until='pattern' needs a pattern")
+        rx = re.compile(pattern) if pattern else None
+        from_line = self.store.cursor(session_id)
+        if from_line is None:
+            from_line = await self.backend.cursor_line(session_id)
+        started = time.monotonic()
+        last_end, last_change = -1, started
+        met, exit_code = False, None
+        async with self.backend.command_events(session_id) as events:
+            while (now := time.monotonic()) - started < timeout_s:
+                if until == "command_end":
+                    state = await self.backend.prompt_state(session_id)
+                    if state in ("editing", "finished"):
+                        met = True
+                        break
+                    if state == "unknown" and self.policy.at_shell(await self.backend.get_session(session_id)):
+                        met = True
+                        break
+                event = await events.get(self.timing.poll_s)
+                if event and event[0] == "end" and until == "command_end":
+                    met, exit_code = True, int(event[1])
+                    break
+                end = await self.backend.cursor_line(session_id)
+                if end != last_end:
+                    last_end, last_change = end, now
+                    if rx:
+                        lines, _ = await self.backend.read_lines(session_id, from_line, end)
+                        if any(rx.search(line) for line in lines):
+                            met = True
+                            break
+                elif until == "idle" and now - last_change >= idle_s:
+                    met = True
+                    break
+        end = await self.backend.cursor_line(session_id)
+        text, truncated, lost = await self._collect(session_id, from_line, end, max_lines)
+        self.store.set_cursor(session_id, end)
+        tail = await self._tail(session_id)
+        return {
+            "session_id": session_id,
+            "met": met,
+            "until": until,
+            "exit_code": exit_code,
+            "waited_s": round(time.monotonic() - started, 2),
+            "waiting_for_input": self.policy.waiting_for_input(tail)
+            and not self.policy.at_shell(await self.backend.get_session(session_id)),
+            "output": text,
+            "truncated": truncated,
+            "lost_lines": lost,
+        }

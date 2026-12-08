@@ -1,0 +1,157 @@
+import pytest
+
+from iterm_mcp_tool.core import Policy, StateStore, TerminalService, Timing
+from iterm_mcp_tool.core.models import Blocked
+
+from .fake import FakeBackend, Script
+
+FAST = Timing(poll_s=0.01, settle_s=0.03, stall_s=0.08, integration_grace_s=0.03, after_input_s=0.01)
+
+
+def make(tmp_path, backend=None, owned=True, confirm=None, **policy):
+    backend = backend or FakeBackend()
+    store = StateStore(tmp_path)
+    if owned:
+        store.set_owned("s1")
+    kwargs = {"confirm": confirm} if confirm else {}
+    return TerminalService(backend, Policy(**policy), store, timing=FAST, **kwargs), backend
+
+
+async def yes(_message):
+    return True
+
+
+async def test_run_returns_exit_code_and_output(tmp_path):
+    svc, backend = make(tmp_path)
+    backend.scripts["make test"] = Script(["line 1", "FAILED x"], exit_code=2)
+    result = await svc.run_command("s1", "make test", timeout_s=1)
+    assert (result.status, result.exit_code, result.output) == ("completed", 2, "line 1\nFAILED x")
+
+
+async def test_run_without_shell_integration_has_no_exit_code(tmp_path):
+    svc, backend = make(tmp_path, FakeBackend(integration=False))
+    backend.scripts["echo hi"] = Script(["hi"])
+    result = await svc.run_command("s1", "echo hi", timeout_s=1)
+    assert (result.status, result.exit_code, result.output) == ("completed", None, "hi")
+
+
+async def test_unowned_session_is_read_only(tmp_path):
+    svc, backend = make(tmp_path, owned=False)
+    result = await svc.run_command("s1", "ls")
+    assert result.status == "blocked" and "read-only" in result.reason
+    assert backend.sent == []
+    assert (await svc.read_output("s1"))["output"]
+
+
+async def test_denied_command_is_never_typed(tmp_path):
+    svc, backend = make(tmp_path, confirm=yes)
+    result = await svc.run_command("s1", "rm -rf /")
+    assert result.status == "blocked" and backend.sent == []
+
+
+async def test_state_changing_command_needs_confirmation(tmp_path):
+    svc, backend = make(tmp_path)
+    assert (await svc.run_command("s1", "terraform apply")).status == "blocked"
+    assert backend.sent == []
+    svc, backend = make(tmp_path, confirm=yes)
+    assert (await svc.run_command("s1", "terraform apply", timeout_s=1)).status == "completed"
+
+
+async def test_protected_context_guards_writes_but_not_reads(tmp_path):
+    backend = FakeBackend(user_vars={"kube_context": "eks-prod-main"})
+    svc, backend = make(tmp_path, backend)
+    blocked = await svc.run_command("s1", "kubectl apply -f x.yaml")
+    assert blocked.status == "blocked" and "kube_context" in blocked.reason
+    assert blocked.context["kube_context"] == "eks-prod-main"
+    assert (await svc.run_command("s1", "kubectl get pods", timeout_s=1)).status == "completed"
+
+
+async def test_protected_word_does_not_match_inside_other_words(tmp_path):
+    svc, _ = make(tmp_path)
+    assert (await svc.run_command("s1", "./build products", timeout_s=1)).status == "completed"
+    assert (await svc.run_command("s1", "./deploy shop-prod")).status == "blocked"
+
+
+async def test_approval_prompt_is_reported_and_not_answered(tmp_path):
+    svc, backend = make(tmp_path, confirm=yes)
+    backend.scripts["terraform apply"] = Script(["Plan: 1 to add"], asks="  Enter a value: ", job="terraform")
+    result = await svc.run_command("s1", "terraform apply", timeout_s=1)
+    assert result.status == "waiting_for_input" and "Enter a value" in result.output
+    svc.confirm = None  # not consulted: the default policy denies outright
+    with pytest.raises(Blocked, match="approval prompt"):
+        await svc.send_input("s1", "yes")
+    with pytest.raises(Blocked, match="approval prompt"):
+        await svc.send_key("s1", "enter")
+    assert backend.sent == ["terraform apply\n"]
+    assert (await svc.send_key("s1", "ctrl-c"))["sent"] == "ctrl-c"
+
+
+async def test_secret_prompt_gets_no_input(tmp_path):
+    svc, backend = make(tmp_path, approval_prompts="allow")
+    backend.scripts["sudo -v"] = Script(asks="Password:", job="sudo")
+    svc.confirm = yes
+    await svc.run_command("s1", "sudo -v", timeout_s=1)
+    with pytest.raises(Blocked, match="secret"):
+        await svc.send_input("s1", "hunter2hunter2")
+
+
+async def test_repl_input_is_typed(tmp_path):
+    svc, backend = make(tmp_path)
+    backend.scripts["python3"] = Script(asks=">>> ", job="python3")
+    assert (await svc.run_command("s1", "python3", timeout_s=1)).status == "waiting_for_input"
+    await svc.send_input("s1", "1 + 1")
+    assert backend.sent[-1] == "1 + 1\n"
+
+
+async def test_busy_session_refuses_a_new_command(tmp_path):
+    svc, backend = make(tmp_path)
+    backend.info.job, backend.state = "sleep", "running"
+    result = await svc.run_command("s1", "ls")
+    assert result.status == "blocked" and "busy" in result.reason
+
+
+async def test_read_output_returns_only_new_lines_and_redacts(tmp_path):
+    svc, backend = make(tmp_path)
+    await svc.read_output("s1")
+    backend.lines[-1:] = ["AWS_SECRET_ACCESS_KEY=abcdefghijklmnop1234", "id AKIAABCDEFGHIJKLMNOP", "$ "]
+    out = (await svc.read_output("s1"))["output"]
+    assert "welcome" not in out
+    assert "abcdefghijklmnop1234" not in out and "AKIAABCDEFGHIJKLMNOP" not in out
+    assert out.count("[REDACTED]") == 2
+
+
+async def test_long_output_keeps_head_and_tail(tmp_path):
+    svc, backend = make(tmp_path)
+    backend.scripts["seq"] = Script([f"row {i}" for i in range(100)])
+    result = await svc.run_command("s1", "seq", timeout_s=1, max_lines=20)
+    lines = result.output.splitlines()
+    assert result.truncated and lines[0] == "row 0" and lines[-1] == "row 99"
+    assert "80 lines omitted" in result.output and len(lines) == 21
+
+
+async def test_wait_for_pattern_and_timeout(tmp_path):
+    svc, backend = make(tmp_path)
+    await svc.read_output("s1")
+    backend.lines[-1:] = ["Apply complete!", "$ "]
+    hit = await svc.wait_for("s1", until="pattern", pattern="Apply complete", timeout_s=1)
+    assert hit["met"] and "Apply complete!" in hit["output"]
+    miss = await svc.wait_for("s1", until="pattern", pattern="never", timeout_s=0.1)
+    assert not miss["met"]
+
+
+async def test_open_session_marks_ownership_and_audits(tmp_path):
+    svc, backend = make(tmp_path, owned=False)
+    info = await svc.open_session("work")
+    assert info.owned and (await svc.list_sessions())[0].owned
+    await svc.run_command("s1", "export TOKEN=supersecretvalue1", timeout_s=1)
+    log = (tmp_path / "audit.jsonl").read_text()
+    assert "open_session" in log and "supersecretvalue1" not in log
+
+
+def test_policy_file_rejects_unknown_keys(tmp_path):
+    path = tmp_path / "policy.toml"
+    path.write_text('write_unowned = true\napproval_prompts = "confirm"\n')
+    assert Policy.load(path).write_unowned
+    path.write_text("write_unowned_typo = true\n")
+    with pytest.raises(ValueError, match="unknown policy keys"):
+        Policy.load(path)

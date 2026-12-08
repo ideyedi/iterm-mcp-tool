@@ -129,7 +129,7 @@ iterm2_print_user_vars() {
 `~/.local/state/iterm-mcp-tool/` 에 둔다.
 
 - `sessions.json` — 도구가 연 세션과 세션별로 마지막으로 읽은 위치
-- `audit.jsonl` — 입력한 명령과 가드 판정. 비밀값 모양은 가려서 적는다
+- `audit.jsonl` — 입력한 명령과 가드 판정. 비밀값 모양은 가려서 적는다. 5 MB 를 넘으면 `audit.jsonl.1` 로 넘기고 3개까지 두며, 30일 지난 기록은 지운다. `policy.toml` 의 `audit_max_mb`, `audit_keep_files`, `audit_keep_days` 로 바꾼다(`audit_keep_days = 0` 은 기간 제한 없음)
 
 ## 7. 문제 해결
 

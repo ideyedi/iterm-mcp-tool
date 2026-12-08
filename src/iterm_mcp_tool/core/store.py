@@ -9,16 +9,32 @@ from __future__ import annotations
 import json
 import os
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from .redact import redact
 
 DEFAULT_STATE_DIR = Path("~/.local/state/iterm-mcp-tool").expanduser()
+# audit.jsonl is renamed to audit.jsonl.1 (older ones shift up) once it passes this size.
+AUDIT_MAX_BYTES = 5 * 1024 * 1024
+AUDIT_KEEP = 3
+# Entries older than this many days are removed; 0 keeps them until rotation drops the file.
+AUDIT_KEEP_DAYS = 30
+TS_FORMAT = "%Y-%m-%dT%H:%M:%S%z"
 
 
 class StateStore:
-    def __init__(self, state_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        state_dir: Path | None = None,
+        audit_max_bytes: int = AUDIT_MAX_BYTES,
+        audit_keep: int = AUDIT_KEEP,
+        audit_keep_days: int = AUDIT_KEEP_DAYS,
+    ) -> None:
+        self.audit_keep_days = audit_keep_days
+        self.audit_max_bytes = audit_max_bytes
+        self.audit_keep = audit_keep
         self.dir = state_dir or DEFAULT_STATE_DIR
         self.dir.mkdir(parents=True, exist_ok=True)
         self._path = self.dir / "sessions.json"
@@ -64,8 +80,56 @@ class StateStore:
             self._save(kept)
 
     def audit(self, action: str, session_id: str, **fields: Any) -> None:
-        entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "action": action, "session_id": session_id}
+        entry = {"ts": time.strftime(TS_FORMAT), "action": action, "session_id": session_id}
         for key, value in fields.items():
             entry[key] = redact(value) if isinstance(value, str) else value
-        with (self.dir / "audit.jsonl").open("a") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        path = self.dir / "audit.jsonl"
+        self._expire(path)
+        self._rotate(path, len(line.encode()))
+        with path.open("a") as fh:
+            fh.write(line)
+
+    def _expire(self, path: Path) -> None:
+        """Once a day, drop entries older than audit_keep_days from the log and its rotated files."""
+        if self.audit_keep_days <= 0:
+            return
+        marker = self.dir / "audit.expired"
+        try:
+            if marker.exists() and time.time() - marker.stat().st_mtime < 86400:
+                return
+            marker.touch()
+            cutoff = datetime.now().astimezone() - timedelta(days=self.audit_keep_days)
+            for file in self.dir.glob(f"{path.name}*"):
+                lines = file.read_text().splitlines(keepends=True)
+                kept = [line for line in lines if not _older(line, cutoff)]
+                if not kept and file != path:
+                    file.unlink()
+                elif len(kept) != len(lines):
+                    tmp = file.with_name(file.name + ".tmp")
+                    tmp.write_text("".join(kept))
+                    os.replace(tmp, file)
+        except OSError:  # housekeeping must not block the entry being written
+            pass
+
+    def _rotate(self, path: Path, incoming: int) -> None:
+        try:
+            if path.stat().st_size + incoming <= self.audit_max_bytes:
+                return
+            # Oldest first, so each rename lands on a free name; the last one is dropped.
+            for n in range(self.audit_keep, 0, -1):
+                older = path.with_name(f"{path.name}.{n}")
+                newer = path if n == 1 else path.with_name(f"{path.name}.{n - 1}")
+                if newer.exists():
+                    os.replace(newer, older)
+            if self.audit_keep < 1:
+                path.unlink(missing_ok=True)
+        except OSError:  # another process rotated first, or the file is not there yet
+            pass
+
+
+def _older(line: str, cutoff: datetime) -> bool:
+    try:
+        return datetime.strptime(json.loads(line)["ts"], TS_FORMAT) < cutoff
+    except (ValueError, KeyError, TypeError):  # keep what cannot be dated
+        return False

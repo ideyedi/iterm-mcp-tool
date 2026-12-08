@@ -184,6 +184,26 @@ async def test_close_only_own_idle_sessions(tmp_path):
     assert svc.store.owner("s1") is None
 
 
+def test_audit_log_rotates_and_drops_the_oldest(tmp_path):
+    store = StateStore(tmp_path, audit_max_bytes=200, audit_keep=2)
+    for n in range(30):
+        store.audit("run_command", "s1", text=f"echo {n}")
+    names = sorted(p.name for p in tmp_path.glob("audit.jsonl*"))
+    assert names == ["audit.jsonl", "audit.jsonl.1", "audit.jsonl.2"]
+    assert all(p.stat().st_size <= 200 for p in tmp_path.glob("audit.jsonl*"))
+    assert "echo 29" in (tmp_path / "audit.jsonl").read_text()
+
+
+def test_audit_entries_expire_after_keep_days(tmp_path):
+    old = '{"ts": "2020-01-01T00:00:00+0900", "action": "run_command", "session_id": "s1"}\n'
+    (tmp_path / "audit.jsonl").write_text(old)
+    (tmp_path / "audit.jsonl.1").write_text(old)
+    StateStore(tmp_path, audit_keep_days=30).audit("run_command", "s1", text="echo new")
+    assert not (tmp_path / "audit.jsonl.1").exists()
+    log = (tmp_path / "audit.jsonl").read_text()
+    assert "2020-01-01" not in log and "echo new" in log
+
+
 def test_look_follows_client_name_and_overrides():
     assert look_for("claude-code").label == "Claude"
     assert look_for("some-new-agent").label == "some-new-agent"

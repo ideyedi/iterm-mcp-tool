@@ -100,6 +100,10 @@ class Policy:
         default_factory=lambda: ["kube_context", "aws_profile", "git_branch"]
     )
 
+    # Audit log: size at which it rotates, rotated files kept, days entries are kept (0 = no limit).
+    audit_max_mb: float = 5
+    audit_keep_files: int = 3
+    audit_keep_days: int = 30
     # How tabs are marked per client: [looks.<part of the client name>] label, color = [r, g, b], icon.
     looks: dict[str, dict] = field(default_factory=dict)
 

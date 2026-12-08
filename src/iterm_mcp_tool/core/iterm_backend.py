@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -15,8 +16,8 @@ from .backend import CommandEvent
 from .look import Look
 from .models import BackendUnavailable, PromptState, SessionInfo, SessionNotFound
 
-# Badge size cannot be set on a single session, so tabs open with a profile of
-# this tool's own. iTerm2 loads it from this folder; it inherits the default profile.
+# Badge size and shell integration loading cannot be set on a single session, so tabs
+# open with a profile of this tool's own. iTerm2 loads it from this folder; it inherits the default profile.
 PROFILE = "iterm-mcp-tool"
 PROFILE_PATH = Path("~/Library/Application Support/iTerm2/DynamicProfiles/iterm-mcp-tool.json").expanduser()
 PROFILE_BODY = {
@@ -29,9 +30,17 @@ PROFILE_BODY = {
             "Badge Max Height": 0.05,
             "Badge Top Margin": 6,
             "Badge Right Margin": 8,
+            # iTerm2 injects its bundled shell integration, so command ends and exit codes
+            # arrive without anything installed in the user's shell files.
+            "Load Shell Integration Automatically": True,
         }
     ]
 }
+# iTerm2 reloads the file a moment after it changes; the tag tells which version it has loaded.
+PROFILE_BODY["Profiles"][0]["Tags"] = [
+    "v-" + hashlib.sha1(json.dumps(PROFILE_BODY, sort_keys=True).encode()).hexdigest()[:10]
+]
+PROFILE_TAG = PROFILE_BODY["Profiles"][0]["Tags"][0]
 PROFILE_LOAD_S = 3.0
 # The badge sits behind the text, so it is drawn half transparent (0-255).
 BADGE_ALPHA = 128
@@ -90,7 +99,7 @@ class ITermBackend:
         return session
 
     async def _describe(self, session: Any, window_id: str = "", tab_id: str = "") -> SessionInfo:
-        names = ["name", "path", "hostname", "username", "jobName", "commandLine", "showingAlternateScreen"]
+        names = ["name", "path", "hostname", "username", "jobName", "commandLine", "showingAlternateScreen", "lastCommand"]
         user = [f"user.{name}" for name in self._context_vars]
         values = await asyncio.gather(
             *(session.async_get_variable(name) for name in names + user), return_exceptions=True
@@ -108,6 +117,8 @@ class ITermBackend:
             job=str(got["jobName"]),
             command_line=str(got["commandLine"]),
             alternate_screen=bool(got["showingAlternateScreen"]),
+            # Only shell integration reports commands, so any value means it is loaded.
+            integrated=bool(got["lastCommand"]),
             window_id=window_id,
             tab_id=tab_id,
             user_vars={name: str(got[f"user.{name}"]) for name in self._context_vars if got[f"user.{name}"]},
@@ -135,8 +146,10 @@ class ITermBackend:
                 PROFILE_PATH.write_text(body)
             deadline = asyncio.get_running_loop().time() + PROFILE_LOAD_S
             while True:
-                loaded = await iterm2.PartialProfile.async_query(self._connection)
-                if any(profile.name == PROFILE for profile in loaded):
+                loaded = await iterm2.PartialProfile.async_query(
+                    self._connection, properties=["Guid", "Name", "Tags"]
+                )
+                if any(p.name == PROFILE and PROFILE_TAG in (p.all_properties.get("Tags") or []) for p in loaded):
                     return PROFILE
                 if asyncio.get_running_loop().time() >= deadline:
                     return None
@@ -152,7 +165,8 @@ class ITermBackend:
             window = await iterm2.Window.async_create(self._connection, profile=profile)
             if window is None:
                 raise BackendUnavailable("iTerm2 did not create a window")
-            session = window.current_tab.current_session
+            tab = window.current_tab
+            session = tab.current_session
         else:
             # Keep the user's tab in front; the new one opens behind it.
             tab = await window.async_create_tab(profile=profile, select=False)
@@ -160,7 +174,10 @@ class ITermBackend:
                 raise BackendUnavailable("iTerm2 did not create a tab")
             session = tab.current_session
         prefix = look.label.lower()
-        await session.async_set_name(f"{prefix}: {name}" if name else prefix)
+        title = f"{prefix}: {name}" if name else prefix
+        await session.async_set_name(title)
+        # Shells put the running command in the session name; the tab title is not theirs to change.
+        await tab.async_set_title(title)
         mark = iterm2.LocalWriteOnlyProfile()
         mark.set_badge_text(look.label)
         mark.set_badge_color(iterm2.Color(*look.color, BADGE_ALPHA))
@@ -170,7 +187,9 @@ class ITermBackend:
             mark.set_icon_mode(iterm2.IconMode.CUSTOM)
             mark.set_custom_icon_path(str(Path(look.icon).expanduser()))
         await session.async_set_profile_properties(mark)
-        return await self._describe(session)
+        info = await self._describe(session)
+        info.name = title
+        return info
 
     async def close_session(self, session_id: str) -> None:
         session = await self._session(session_id)

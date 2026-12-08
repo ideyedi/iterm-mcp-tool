@@ -55,9 +55,12 @@ class StateStore:
         record = self._load().get(session_id, {})
         return str(record.get("owner", "")) if record.get("owned") else None
 
-    def set_owned(self, session_id: str, owner: str = "") -> None:
+    def title(self, session_id: str) -> str:
+        return str(self._load().get(session_id, {}).get("title", ""))
+
+    def set_owned(self, session_id: str, owner: str = "", title: str = "") -> None:
         data = self._load()
-        data.setdefault(session_id, {}).update(owned=True, owner=owner)
+        data.setdefault(session_id, {}).update(owned=True, owner=owner, title=title)
         self._save(data)
 
     def forget(self, session_id: str) -> None:

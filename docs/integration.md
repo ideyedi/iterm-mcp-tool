@@ -6,16 +6,24 @@ iterm-mcp-tool 을 Claude 에 붙이고, 가드를 환경에 맞게 조정하는
 
 1. **Python API 켜기.** Settings > General > Magic > Enable Python API.
 2. **자동화 권한 허용.** 서버가 처음 연결할 때 macOS 가 "iTerm2 제어" 권한을 묻는다. 허용해야 연결된다.
-3. **셸 통합 설치(권장).** iTerm2 메뉴 > Install Shell Integration. 셸 설정 파일에 한 줄이 추가된다.
 
-셸 통합이 있고 없고의 차이:
+셸 통합은 따로 설치하지 않아도 된다. 아래 설명대로 도구가 여는 탭에는 자동으로 붙는다.
+
+### 셸 통합
+
+터미널은 글자만 받아 그리기 때문에 어디까지가 프롬프트이고 명령이 언제 끝났는지 모른다. 셸 통합은 iTerm2 가 제공하는 작은 셸 스크립트로, 셸이 그 경계를 터미널에 알려 주게 한다.
+
+- **하는 일.** 셸의 훅(명령 실행 직전·직후에 도는 함수)에 걸려 프롬프트 시작, 명령 시작, 명령 종료 시점마다 화면에 보이지 않는 표시를 보낸다. 종료 표시에는 종료 코드가 들어간다.
+- **함께 알려 주는 것.** 현재 디렉터리, 호스트 이름, 사용자 이름.
+- **도구가 여는 탭.** 전용 프로파일이 iTerm2 에 들어 있는 셸 통합을 자동으로 불러온다. 셸 설정 파일은 건드리지 않는다.
+- **직접 연 탭에도 쓰려면.** `curl -L https://iterm2.com/shell_integration/zsh -o ~/.iterm2_shell_integration.zsh` 로 받고 `~/.zshrc` 에 `source ~/.iterm2_shell_integration.zsh` 한 줄을 넣는다. 도구를 쓰는 데는 필요 없다.
+- **SSH 원격.** 원격 셸에는 자동으로 붙지 않는다. 원격에도 설치해야 그쪽 명령의 종료 신호가 온다.
 
 | | 셸 통합 있음 | 없음 |
 |---|---|---|
 | 종료 코드 | 받음 | 없음 (`exit_code: null`) |
-| 완료 판단 | 셸의 종료 신호 | 셸이 앞에 나오고 출력이 멈춘 시점 |
-| 짧은 명령 응답 | 즉시 | 약 2초 |
-| SSH 원격 | 원격에도 설치해야 신호가 옴 | 출력 멈춤으로 판단 |
+| 완료 판단 | 셸의 종료 신호 | 셸이 앞에 나오고, 출력이 멈추고, 프롬프트가 다시 그려진 시점 |
+| 짧은 명령 응답 | 1초 안쪽 | 약 2초 |
 
 ## 2. Claude 에 등록
 
@@ -60,6 +68,7 @@ claude mcp add --scope user iterm -- uv run --directory /path/to/iterm-mcp-tool 
    - `running` — 시간 안에 안 끝났다. `wait_for` 로 기다린다.
    - `waiting_for_input` — 프로그램이 묻고 멈췄다. 사람이 답할지 정한다.
    - `blocked` — 가드가 막았다. `reason` 에 이유가 있다.
+   - 출력이 페이저(less 등)로 열리지 않게 전용 탭에는 `PAGER=cat`, `AWS_PAGER=` 같은 환경 변수를 넣어 둔다. 그래도 페이저가 열리면 첫 화면을 읽고 `q` 로 닫은 뒤 `completed` 로 돌려주며 `reason` 에 그 사실을 적는다.
 3. REPL 은 `run_command` 로 띄우고 `send_input` 으로 대화한다.
 4. 일이 끝나면 `close_session` 으로 탭을 닫는다. 프로그램이 실행 중이면 막히고, `force` 를 주면 그 프로그램째 닫는다. 자기가 연 탭만 닫을 수 있다.
 
@@ -103,6 +112,8 @@ write_unowned = false
 | `secret_prompt_patterns` | 비밀값 프롬프트로 보는 화면 |
 | `context_vars` | 세션에서 읽어 올 사용자 변수 이름 |
 | `looks` | 클라이언트별 탭 표시 |
+| `session_env` | 전용 탭에 넣는 환경 변수(기본: 페이저 끄기) |
+| `pagers`, `quit_pagers` | 페이저로 보는 프로그램 이름, 자동으로 닫을지 |
 
 전체 키와 기본값은 [`core/policy.py`](../src/iterm_mcp_tool/core/policy.py) 의 `Policy` 에 있다.
 
@@ -112,7 +123,7 @@ write_unowned = false
 
 가드는 명령 글자만으로는 지금 셸이 어느 클러스터·계정을 보고 있는지 모른다. 셸이 iTerm2 사용자 변수로 알려 주면 그 값도 `protected_patterns` 와 대조하고, 결과의 `context` 에 함께 돌려준다.
 
-셸 통합을 불러오는 줄보다 **앞에** 아래 함수를 둔다(zsh 기준).
+`~/.zshrc` 에 아래 함수를 둔다(zsh 기준). 셸 통합을 직접 불러오고 있다면 그 줄보다 **앞에** 둔다.
 
 ```zsh
 iterm2_print_user_vars() {
@@ -136,7 +147,7 @@ iterm2_print_user_vars() {
 | 증상 | 확인할 것 |
 |---|---|
 | `cannot reach iTerm2` | iTerm2 실행 여부, Python API 설정, 자동화 권한 |
-| `exit_code` 가 항상 `null` | 셸 통합 설치 여부 |
+| `exit_code` 가 항상 `null` | 전용 프로파일(`iterm-mcp-tool`)로 열린 탭인지, SSH 원격이라면 원격에 셸 통합이 있는지 |
 | `this session ... is read-only` | 이 클라이언트가 `open_session` 으로 연 세션에 입력해야 한다 |
 | `the session is busy running ...` | 실행 중인 프로그램이 있다. `wait_for` 로 기다리거나 `send_key` 로 멈춘다 |
 | 확인이 필요한 명령이 전부 막힘 | 클라이언트가 elicitation 을 지원하는지 |

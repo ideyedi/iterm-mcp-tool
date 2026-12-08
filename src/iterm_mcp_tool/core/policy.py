@@ -100,6 +100,19 @@ class Policy:
         default_factory=lambda: ["kube_context", "aws_profile", "git_branch"]
     )
 
+    # Set in every session this tool opens, so commands print instead of opening a pager.
+    session_env: dict[str, str] = field(
+        default_factory=lambda: {
+            "PAGER": "cat",
+            "GIT_PAGER": "cat",
+            "MANPAGER": "cat",
+            "AWS_PAGER": "",
+            "SYSTEMD_PAGER": "",
+        }
+    )
+    # A command that still ends up in one of these is read and the pager is closed with q.
+    pagers: list[str] = field(default_factory=lambda: ["less", "more", "most"])
+    quit_pagers: bool = True
     # Audit log: size at which it rotates, rotated files kept, days entries are kept (0 = no limit).
     audit_max_mb: float = 5
     audit_keep_files: int = 3

@@ -112,7 +112,7 @@ async def test_busy_session_refuses_a_new_command(tmp_path):
 
 
 async def test_stale_prompt_state_does_not_hide_a_running_job(tmp_path):
-    svc, backend = make(tmp_path)
+    svc, backend = make(tmp_path, FakeBackend(integration=False))
     backend.info.job, backend.state = "k9s", "editing"
     assert (await svc.run_command("s1", "ls")).status == "blocked"
     assert not (await svc.wait_for("s1", timeout_s=0.1))["met"]
@@ -168,6 +168,34 @@ async def test_sessions_belong_to_the_client_that_opened_them(tmp_path):
     assert result.status == "blocked" and "another client (codex-mcp-client)" in result.reason
 
 
+@pytest.mark.parametrize("integration", [True, False])
+async def test_pager_is_read_and_closed(tmp_path, integration):
+    svc, backend = make(tmp_path, FakeBackend(integration=integration))
+    backend.scripts["git log"] = Script(["commit abc", "commit def"], asks="(END)", job="less")
+    result = await svc.run_command("s1", "git log", timeout_s=2)
+    assert result.status == "completed" and "commit abc" in result.output and "pager" in result.reason
+    assert backend.sent[-1] == "q" and backend.info.job == "zsh"
+
+
+async def test_quiet_command_is_not_done_while_the_job_name_lags(tmp_path):
+    svc, backend = make(tmp_path, FakeBackend(integration=False))
+    # Still running, but the terminal has not noticed the new foreground job yet.
+    backend.scripts["sleep 60"] = Script(asks="", job="zsh")
+    assert (await svc.run_command("s1", "sleep 60", timeout_s=0.4)).status == "running"
+
+
+async def test_lagging_job_name_does_not_block_an_integrated_session(tmp_path):
+    svc, backend = make(tmp_path)
+    backend.info.job = "sleep"  # the command ended, the terminal still reports its job
+    assert (await svc.run_command("s1", "ls", timeout_s=1)).status == "completed"
+
+
+async def test_open_session_turns_pagers_off(tmp_path):
+    svc, backend = make(tmp_path, owned=False)
+    await svc.open_session("work")
+    assert backend.sent == [" export PAGER=cat GIT_PAGER=cat MANPAGER=cat AWS_PAGER='' SYSTEMD_PAGER=''\n"]
+
+
 async def test_close_only_own_idle_sessions(tmp_path):
     svc, backend = make(tmp_path, owned=False, write_unowned=True)
     with pytest.raises(Blocked, match="not opened by this tool"):
@@ -177,7 +205,7 @@ async def test_close_only_own_idle_sessions(tmp_path):
     with pytest.raises(Blocked, match=r"another client \(codex\)"):
         await svc.close_session("s1")
     svc.client = "codex"
-    backend.info.job = "vim"
+    backend.info.job, backend.state = "vim", "running"
     with pytest.raises(Blocked, match="running 'vim'"):
         await svc.close_session("s1")
     assert (await svc.close_session("s1", force=True))["closed"] and backend.closed

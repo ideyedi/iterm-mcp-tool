@@ -34,7 +34,7 @@ class _Events:
 class FakeBackend:
     def __init__(self, integration: bool = True, **info) -> None:
         self.integration = integration
-        self.info = SessionInfo(session_id="s1", job="zsh", cwd="/tmp", **info)
+        self.info = SessionInfo(session_id="s1", job="zsh", cwd="/tmp", integrated=integration, **info)
         self.lines = ["welcome", PROMPT]
         self.scripts: dict[str, Script] = {}
         self.sent: list[str] = []
@@ -65,6 +65,13 @@ class FakeBackend:
     async def send_text(self, session_id, text):
         self._check(session_id)
         self.sent.append(text)
+        if self.info.job == "less" and text == "q":
+            self.info.job = "zsh"
+            self.lines.append(PROMPT)
+            if self.integration:
+                self.state = "finished"
+                self.queue.put_nowait(("end", 0))
+            return
         typed = text.rstrip("\n")
         self.lines[-1] += typed
         if not text.endswith("\n"):

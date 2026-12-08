@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shlex
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -89,14 +90,21 @@ class TerminalService:
     def _mark(self, info: SessionInfo) -> SessionInfo:
         owner = self.store.owner(info.session_id)
         info.owner = owner or ""
+        # The terminal reports whatever the shell last put in the name; ours is the one given at open.
+        info.name = self.store.title(info.session_id) or info.name
         # A record or a caller without a client name predates per-client ownership.
         info.owned = owner is not None and (not owner or not self.client or owner == self.client)
         return info
 
     async def open_session(self, name: str = "") -> SessionInfo:
         info = await self.backend.create_session(name, look_for(self.client, self.policy.looks))
-        self.store.set_owned(info.session_id, self.client)
+        self.store.set_owned(info.session_id, self.client, info.name)
         info = await self._until_shell_ready(info)
+        if self.policy.session_env:
+            # The leading space keeps the line out of shell history.
+            pairs = " ".join(f"{k}={shlex.quote(v)}" for k, v in self.policy.session_env.items())
+            await self.backend.send_text(info.session_id, f" export {pairs}\n")
+            info = await self._until_shell_ready(info)
         self.store.set_cursor(info.session_id, await self.backend.cursor_line(info.session_id))
         self._audit("open_session", info.session_id, name=name)
         return self._mark(info)
@@ -113,7 +121,7 @@ class TerminalService:
             )
             self._audit("close_session", session_id, verdict="deny", reason=reason)
             raise Blocked(reason)
-        if not force and not self.policy.at_shell(info):
+        if not force and self._busy(info, await self.backend.prompt_state(session_id)):
             raise Blocked(
                 f"the session is running '{info.job}'; stop it first, or close with force "
                 "if the user agrees to kill it"
@@ -226,7 +234,7 @@ class TerminalService:
             state = await self.backend.prompt_state(session_id)
             # A session without working shell integration can keep reporting a stale
             # "editing" prompt, so the foreground job has the final say.
-            if state == "running" or not self.policy.at_shell(info):
+            if self._busy(info, state):
                 raise Blocked(
                     f"the session is busy running '{info.job}'; wait for it, "
                     "or use send_input / send_key to talk to that program"
@@ -240,7 +248,7 @@ class TerminalService:
         self._audit("run_command", session_id, text=command, verdict="allow", context=context)
         async with self.backend.command_events(session_id) as events:
             await self.backend.send_text(session_id, command + "\n")
-            status, exit_code = await self._await_command(session_id, events, started, timeout_s)
+            status, exit_code, paged = await self._await_command(session_id, events, started, timeout_s)
         duration = round(time.monotonic() - started, 2)
 
         end = await self.backend.cursor_line(session_id)
@@ -250,7 +258,15 @@ class TerminalService:
         text, truncated, _ = await self._collect(session_id, start_line + 1, last, max_lines)
         self.store.set_cursor(session_id, end)
         reason = ""
-        if status == "running":
+        if paged is not None:
+            # A pager draws on the alternate screen, which leaves nothing in the scrollback.
+            lines, truncated = clip(strip_trailing_blank(paged), max_lines)
+            text = redact("\n".join(lines))
+            reason = (
+                "the output opened in a pager, which was closed after reading its first screen; "
+                "for all of it run the command again piped to cat"
+            )
+        elif status == "running":
             reason = f"still running after {timeout_s:g}s; use wait_for or read_output"
         elif status == "waiting_for_input":
             reason = "the program stopped and appears to be waiting for input"
@@ -262,8 +278,9 @@ class TerminalService:
         events: Any,
         started: float,
         timeout_s: float,
-    ) -> tuple[Literal["completed", "running", "waiting_for_input"], int | None]:
+    ) -> tuple[Literal["completed", "running", "waiting_for_input"], int | None, list[str] | None]:
         t = self.timing
+        paged: list[str] | None = None
         integrated = False
         last_end = -1
         last_change = started
@@ -272,24 +289,61 @@ class TerminalService:
             if event:
                 integrated = True
                 if event[0] == "end":
-                    return "completed", int(event[1])
+                    await self._until_prompt_drawn(session_id)
+                    return "completed", int(event[1]), paged
                 continue
             end = await self.backend.cursor_line(session_id)
             if end != last_end:
                 last_end, last_change = end, now
                 continue
             quiet = now - last_change
+            if paged is None and self.policy.quit_pagers and quiet >= t.settle_s:
+                info = await self.backend.get_session(session_id)
+                if info.job in self.policy.pagers:
+                    paged = await self.backend.screen(session_id)
+                    await self.backend.send_text(session_id, "q")
+                    last_change = now
+                    continue
             if not integrated and now - started >= t.integration_grace_s and quiet >= t.settle_s:
-                info = await self.backend.get_session(session_id)
-                if self.policy.at_shell(info):
-                    return "completed", None
+                if await self._back_at_prompt(session_id, end):
+                    return "completed", None, paged
             if quiet >= t.stall_s:
-                info = await self.backend.get_session(session_id)
-                if not self.policy.at_shell(info) and self.policy.waiting_for_input(
-                    await self._tail(session_id)
-                ):
-                    return "waiting_for_input", None
-        return "running", None
+                # Shell integration knows a command is running before the job name catches up.
+                busy = self._busy(
+                    await self.backend.get_session(session_id), await self.backend.prompt_state(session_id)
+                )
+                if busy and self.policy.waiting_for_input(await self._tail(session_id)):
+                    return "waiting_for_input", None, paged
+        return "running", None, paged
+
+    def _busy(self, info: SessionInfo, state: str) -> bool:
+        """Whether a program other than the shell prompt has the session."""
+        if info.integrated:
+            # The job name can trail by seconds in a tab that is not in front.
+            return state == "running"
+        # Without shell integration the prompt state is a stale "editing", so the job decides.
+        return state == "running" or not self.policy.at_shell(info)
+
+    async def _until_prompt_drawn(self, session_id: str) -> None:
+        """The end of a command is reported before the next prompt is drawn; output is cut there."""
+        deadline = time.monotonic() + self.timing.settle_s
+        while time.monotonic() < deadline:
+            if await self.backend.prompt_state(session_id) == "editing":
+                return
+            await asyncio.sleep(self.timing.poll_s / 5)
+
+    async def _back_at_prompt(self, session_id: str, end: int) -> bool:
+        """Whether a command has ended, judged without shell-integration events."""
+        info = await self.backend.get_session(session_id)
+        if self._busy(info, await self.backend.prompt_state(session_id)):
+            return False
+        if info.integrated:
+            return True
+        # iTerm2 can take seconds to notice a new foreground job in a tab that is not
+        # in front, so the job alone is not proof. A prompt leaves text on the cursor's
+        # line; a command that is still running leaves the cursor on an empty one.
+        lines, _ = await self.backend.read_lines(session_id, end, end)
+        return bool(lines and lines[-1].strip())
 
     async def send_input(
         self,
@@ -355,8 +409,7 @@ class TerminalService:
         async with self.backend.command_events(session_id) as events:
             while (now := time.monotonic()) - started < timeout_s:
                 if until == "command_end":
-                    state = await self.backend.prompt_state(session_id)
-                    if state != "running" and self.policy.at_shell(await self.backend.get_session(session_id)):
+                    if await self._back_at_prompt(session_id, await self.backend.cursor_line(session_id)):
                         met = True
                         break
                 event = await events.get(self.timing.poll_s)

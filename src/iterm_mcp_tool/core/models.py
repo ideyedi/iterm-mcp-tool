@@ -38,6 +38,8 @@ class SessionInfo:
     job: str = ""
     command_line: str = ""
     alternate_screen: bool = False
+    # Shell integration is loaded, so the prompt state can be trusted over the job name.
+    integrated: bool = False
     window_id: str = ""
     tab_id: str = ""
     user_vars: dict[str, str] = field(default_factory=dict)

@@ -29,14 +29,48 @@ iterm-mcp-tool 을 Claude 에 붙이고, 가드를 환경에 맞게 조정하는
 
 ### Claude Code
 
+서버는 상시 떠 있는 프로세스가 아니다. Claude Code 가 세션을 시작할 때 등록된 명령으로 띄우고 세션이 끝나면 같이 끝난다. 한 번 등록하면 재부팅 뒤에도 Claude 를 열 때마다 다시 뜬다. iTerm2 는 따로 켜 두어야 한다.
+
+등록 방식은 둘 중 하나를 고른다.
+
+**GitHub 에서 받아 쓰기** — 다른 Mac 에 설치할 때.
+
 ```bash
 claude mcp add --scope user iterm -- uvx --from git+https://github.com/ideyedi/iterm-mcp-tool iterm-mcp-tool
 ```
 
-레포를 받아 둔 경우에는 그 디렉터리를 가리킨다.
+`uvx` 는 처음 받은 버전을 캐시에 둔다. 새 버전을 받으려면 한 번 갱신한다.
+
+```bash
+uvx --refresh --from git+https://github.com/ideyedi/iterm-mcp-tool iterm-mcp-tool
+```
+
+**받아 둔 레포를 가리키기** — 코드를 고치며 쓸 때. 고친 내용이 다음 세션에 바로 반영된다. 작업 폴더의 코드를 그대로 실행하므로, 수정 중이라 깨져 있으면 서버도 뜨지 않는다.
 
 ```bash
 claude mcp add --scope user iterm -- uv run --directory /path/to/iterm-mcp-tool iterm-mcp-tool
+```
+
+알아 둘 점:
+
+- `--scope user` 는 `~/.claude.json` 에 적어 어느 폴더에서 열어도 붙게 한다.
+- 등록은 새로 여는 세션부터 적용된다. 열려 있던 세션에는 붙지 않는다.
+- 같은 이름이 이미 있으면 `already exists` 로 거부된다. 방식을 바꾸려면 지우고 다시 추가한다.
+
+```bash
+claude mcp remove --scope user iterm
+```
+
+- 연결 상태는 `claude mcp list` 로 본다.
+- 처음 호출할 때 macOS 가 iTerm2 제어 권한을 다시 물을 수 있다.
+
+### 이 도구를 먼저 쓰게 하기
+
+어떤 도구를 부를지는 클라이언트가 정한다. 사용자가 지켜봐야 하는 명령을 내장 셸 대신 이 도구로 실행하게 하려면 프로젝트의 `CLAUDE.md` 에 규칙을 적는다.
+
+```markdown
+사용자가 터미널에서 지켜보거나 직접 답해야 하는 명령(terraform, 클러스터 변경, 오래 걸리거나 대화형인 명령)은
+iterm MCP 도구로 전용 탭을 열어 실행한다. 승인 프롬프트에는 답하지 않고 사용자에게 넘긴다.
 ```
 
 ### Claude Desktop

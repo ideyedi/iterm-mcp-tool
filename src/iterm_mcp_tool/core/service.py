@@ -59,6 +59,8 @@ class Timing:
     # How long to wait for shell integration to report the command started.
     integration_grace_s: float = 1.5
     after_input_s: float = 0.5
+    # How long a new session gets to start its shell and draw a prompt.
+    session_ready_s: float = 8.0
 
 
 @dataclass
@@ -81,9 +83,24 @@ class TerminalService:
     async def open_session(self, name: str = "") -> SessionInfo:
         info = await self.backend.create_session(name)
         self.store.set_owned(info.session_id)
+        info = await self._until_shell_ready(info)
         self.store.set_cursor(info.session_id, await self.backend.cursor_line(info.session_id))
         self.store.audit("open_session", info.session_id, name=name)
         info.owned = True
+        return info
+
+    async def _until_shell_ready(self, info: SessionInfo) -> SessionInfo:
+        """Text typed before the shell starts is echoed raw and garbles the first command."""
+        started = time.monotonic()
+        last_end, stable_since = -1, started
+        while (now := time.monotonic()) - started < self.timing.session_ready_s:
+            end = await self.backend.cursor_line(info.session_id)
+            if end != last_end:
+                last_end, stable_since = end, now
+            info = await self.backend.get_session(info.session_id)
+            if self.policy.at_shell(info) and info.job != "login" and now - stable_since >= self.timing.settle_s:
+                break
+            await asyncio.sleep(self.timing.poll_s)
         return info
 
     async def _info(self, session_id: str) -> SessionInfo:
@@ -175,7 +192,9 @@ class TerminalService:
         try:
             await self._enforce(self.policy.check_write(info), "run_command", session_id, command)
             state = await self.backend.prompt_state(session_id)
-            if state == "running" or (state == "unknown" and not self.policy.at_shell(info)):
+            # A session without working shell integration can keep reporting a stale
+            # "editing" prompt, so the foreground job has the final say.
+            if state == "running" or not self.policy.at_shell(info):
                 raise Blocked(
                     f"the session is busy running '{info.job}'; wait for it, "
                     "or use send_input / send_key to talk to that program"
@@ -305,10 +324,7 @@ class TerminalService:
             while (now := time.monotonic()) - started < timeout_s:
                 if until == "command_end":
                     state = await self.backend.prompt_state(session_id)
-                    if state in ("editing", "finished"):
-                        met = True
-                        break
-                    if state == "unknown" and self.policy.at_shell(await self.backend.get_session(session_id)):
+                    if state != "running" and self.policy.at_shell(await self.backend.get_session(session_id)):
                         met = True
                         break
                 event = await events.get(self.timing.poll_s)

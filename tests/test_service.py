@@ -110,6 +110,15 @@ async def test_busy_session_refuses_a_new_command(tmp_path):
     assert result.status == "blocked" and "busy" in result.reason
 
 
+async def test_stale_prompt_state_does_not_hide_a_running_job(tmp_path):
+    svc, backend = make(tmp_path)
+    backend.info.job, backend.state = "k9s", "editing"
+    assert (await svc.run_command("s1", "ls")).status == "blocked"
+    assert not (await svc.wait_for("s1", timeout_s=0.1))["met"]
+    backend.info.job = "zsh"
+    assert (await svc.wait_for("s1", timeout_s=0.5))["met"]
+
+
 async def test_read_output_returns_only_new_lines_and_redacts(tmp_path):
     svc, backend = make(tmp_path)
     await svc.read_output("s1")

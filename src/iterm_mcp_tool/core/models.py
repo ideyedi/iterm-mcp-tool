@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 PromptState = Literal["editing", "running", "finished", "unknown"]
-RunStatus = Literal["completed", "running", "waiting_for_input", "blocked"]
+RunStatus = Literal["completed", "running", "waiting_for_input", "awaiting_user", "blocked"]
 
 
 class TerminalError(Exception):

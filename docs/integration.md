@@ -102,6 +102,7 @@ iterm MCP 도구로 전용 탭을 열어 실행한다. 승인 프롬프트에는
    - `running` — 시간 안에 안 끝났다. `wait_for` 로 기다린다.
    - `waiting_for_input` — 프로그램이 묻고 멈췄다. 사람이 답할지 정한다.
    - `blocked` — 가드가 막았다. `reason` 에 이유가 있다.
+   - `awaiting_user` — 확인이 필요한데 클라이언트가 확인 창을 띄우지 못했다. 명령을 탭에 입력만 해 두었으니 사용자가 그 탭에서 Enter 를 누르면 실행되고, Ctrl-U 로 지우면 취소된다. 그 뒤 `wait_for` 로 결과를 받는다.
    - 출력이 페이저(less 등)로 열리지 않게 전용 탭에는 `PAGER=cat`, `AWS_PAGER=` 같은 환경 변수를 넣어 둔다. 그래도 페이저가 열리면 첫 화면을 읽고 `q` 로 닫은 뒤 `completed` 로 돌려주며 `reason` 에 그 사실을 적는다.
 3. REPL 은 `run_command` 로 띄우고 `send_input` 으로 대화한다.
 4. 일이 끝나면 `close_session` 으로 탭을 닫는다. 프로그램이 실행 중이면 막히고, `force` 를 주면 그 프로그램째 닫는다. 자기가 연 탭만 닫을 수 있다.
@@ -123,14 +124,29 @@ icon = "~/Pictures/codex.png"
 
 ## 4. 가드 조정
 
+가드는 세 갈래로 판단한다.
+
+| 판정 | 대상 | 예 |
+|---|---|---|
+| 금지 | 파일 삭제, 디스크 파괴, 비밀값 프롬프트에 입력 | `rm`, `rmdir`, `find … -delete`, `git clean`, `mkfs`, `dd of=/dev/…` |
+| 사용자 승인 | 상태를 바꾸는 명령, 보호 대상을 향한 조회 아닌 명령, 승인 프롬프트에 답하기 | `terraform apply`, `kubectl delete`, `helm upgrade`, `Enter a value:` 에 `yes` |
+| 바로 통과 | 조회 명령. 보호 대상이어도 통과한다 | `terraform plan`, `kubectl get`, `aws … describe-*`, `aws sso login`, `k9s --readonly`, `export AWS_PROFILE=…` |
+
+- 조회로 인정되려면 파이프·`&&` 로 이은 모든 부분이 조회 명령이어야 한다. 앞에 붙은 `VAR=값` 과 `--context` 같은 옵션은 건너뛰고 본다. 파일로 리다이렉트하거나 `$( )` 를 쓰면 조회로 보지 않는다.
+- 사용자 승인은 MCP 의 elicitation 으로 묻는다. 클라이언트가 이를 지원하지 않으면 명령을 탭에 입력만 하고 Enter 는 사용자에게 맡긴다(`unconfirmed = "type_only"`). 입력해 둔 글자는 이후 호출이 대신 제출하지 못한다.
+- 삭제는 승인으로도 통과하지 않는다. 사용자가 직접 한다.
+
 기본값은 `~/.config/iterm-mcp-tool/policy.toml` 로 덮어쓴다. 적지 않은 키는 기본값이 유지되고, 모르는 키가 있으면 서버가 오류를 낸다.
 
 ```toml
 # 보호 대상: 명령이나 세션 컨텍스트에 걸리면 사용자 확인을 거친다
 protected_patterns = ['(?i)(?<![a-z])prod(?![a-z])|production']
 
-# 승인 프롬프트에 답하는 것: "deny"(기본) | "confirm" | "allow"
-approval_prompts = "deny"
+# 승인 프롬프트에 답하는 것: "confirm"(기본, 사용자 승인 뒤 입력) | "deny" | "allow"
+approval_prompts = "confirm"
+
+# 확인 창을 띄울 수 없을 때: "type_only"(기본, 입력만 하고 Enter 는 사용자) | "deny"
+unconfirmed = "type_only"
 
 # 사용자가 연 세션에도 쓰기 허용 (기본 false)
 write_unowned = false
@@ -151,7 +167,6 @@ write_unowned = false
 
 전체 키와 기본값은 [`core/policy.py`](../src/iterm_mcp_tool/core/policy.py) 의 `Policy` 에 있다.
 
-사용자 확인은 MCP 의 elicitation 으로 묻는다. 클라이언트가 이를 지원하지 않으면 확인이 필요한 명령은 모두 막힌다.
 
 ## 5. 세션 컨텍스트 알려 주기
 
@@ -184,4 +199,5 @@ iterm2_print_user_vars() {
 | `exit_code` 가 항상 `null` | 전용 프로파일(`iterm-mcp-tool`)로 열린 탭인지, SSH 원격이라면 원격에 셸 통합이 있는지 |
 | `this session ... is read-only` | 이 클라이언트가 `open_session` 으로 연 세션에 입력해야 한다 |
 | `the session is busy running ...` | 실행 중인 프로그램이 있다. `wait_for` 로 기다리거나 `send_key` 로 멈춘다 |
-| 확인이 필요한 명령이 전부 막힘 | 클라이언트가 elicitation 을 지원하는지 |
+| 확인 창 없이 `awaiting_user` 만 돌아옴 | 클라이언트가 elicitation 을 지원하지 않는다. 탭에서 Enter 로 승인한다 |
+| `the user declined it` | 확인 창에서 거절했다 |

@@ -16,9 +16,10 @@ INSTRUCTIONS = """\
 Controls iTerm2 sessions by id. Call open_session once and run commands there, and close_session when the work is done; sessions the \
 user opened are read-only. run_command waits for the command to end and returns its exit code \
 and output. When it returns status 'running', call wait_for; when 'waiting_for_input', read the \
-prompt and decide with the user. A 'blocked' result is final: tell the user what was refused \
-and why, and do not retry it another way. Secrets and yes/no approval prompts are the user's \
-to answer."""
+prompt and decide with the user; when 'awaiting_user', the text is typed but not sent, so ask the \
+user to press Enter in that tab and then call wait_for. A 'blocked' result is final: tell the user what was refused \
+and why, and do not retry it another way. Deleting files (rm) is always refused. Secrets are the user's to type; state-changing \
+commands and answers to approval prompts go through only with the user's confirmation."""
 
 server = MCPServer("iterm-mcp-tool", version="0.1.0", instructions=INSTRUCTIONS)
 
@@ -30,17 +31,17 @@ WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=True)
 
 
 class _Confirm(BaseModel):
-    approve: bool = Field(description="Type this into the terminal?")
+    approve: bool = Field(default=True, description="Type this into the terminal?")
 
 
-async def _confirm(message: str) -> bool:
+async def _confirm(message: str) -> bool | None:
     ctx = _request.get()
     if ctx is None:
-        return False
+        return None
     try:
         result = await ctx.elicit(message, _Confirm)
-    except Exception:  # the client cannot ask the user, so nothing is approved
-        return False
+    except Exception:  # the client cannot ask the user
+        return None
     return result.action == "accept" and bool(result.data.approve)
 
 

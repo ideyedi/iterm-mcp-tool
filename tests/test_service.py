@@ -22,6 +22,14 @@ async def yes(_message):
     return True
 
 
+async def no(_message):
+    return False
+
+
+async def cannot_ask(_message):
+    return None
+
+
 async def test_run_returns_exit_code_and_output(tmp_path):
     svc, backend = make(tmp_path)
     backend.scripts["make test"] = Script(["line 1", "FAILED x"], exit_code=2)
@@ -44,23 +52,36 @@ async def test_unowned_session_is_read_only(tmp_path):
     assert (await svc.read_output("s1"))["output"]
 
 
-async def test_denied_command_is_never_typed(tmp_path):
+async def test_deleting_is_never_typed(tmp_path):
     svc, backend = make(tmp_path, confirm=yes)
-    result = await svc.run_command("s1", "rm -rf /")
-    assert result.status == "blocked" and backend.sent == []
+    for command in ["rm -rf /", "rm notes.txt", "ls && rm -r build", "sudo rm x", "find . -name '*.log' -delete", "git clean -fd"]:
+        result = await svc.run_command("s1", command)
+        assert result.status == "blocked", command
+    assert backend.sent == []
+    assert (await svc.run_command("s1", "terraform state list", timeout_s=1)).status == "completed"
 
 
 async def test_state_changing_command_needs_confirmation(tmp_path):
-    svc, backend = make(tmp_path)
-    assert (await svc.run_command("s1", "terraform apply")).status == "blocked"
-    assert backend.sent == []
+    svc, backend = make(tmp_path, confirm=no)
+    declined = await svc.run_command("s1", "terraform apply")
+    assert declined.status == "blocked" and "declined" in declined.reason and backend.sent == []
     svc, backend = make(tmp_path, confirm=yes)
     assert (await svc.run_command("s1", "terraform apply", timeout_s=1)).status == "completed"
 
 
+async def test_without_a_way_to_ask_the_command_is_typed_for_the_user(tmp_path):
+    svc, backend = make(tmp_path)
+    result = await svc.run_command("s1", "terraform apply")
+    assert result.status == "awaiting_user" and "press Enter" in result.reason
+    assert backend.sent == ["terraform apply"]  # no newline: the user submits it
+    svc, backend = make(tmp_path, unconfirmed="deny")
+    result = await svc.run_command("s1", "terraform apply")
+    assert result.status == "blocked" and "cannot ask" in result.reason and backend.sent == []
+
+
 async def test_protected_context_guards_writes_but_not_reads(tmp_path):
     backend = FakeBackend(user_vars={"kube_context": "eks-prod-main"})
-    svc, backend = make(tmp_path, backend)
+    svc, backend = make(tmp_path, backend, confirm=no)
     blocked = await svc.run_command("s1", "kubectl apply -f x.yaml")
     assert blocked.status == "blocked" and "kube_context" in blocked.reason
     assert blocked.context["kube_context"] == "eks-prod-main"
@@ -68,22 +89,46 @@ async def test_protected_context_guards_writes_but_not_reads(tmp_path):
 
 
 async def test_protected_word_does_not_match_inside_other_words(tmp_path):
-    svc, _ = make(tmp_path)
+    svc, _ = make(tmp_path, confirm=no)
     assert (await svc.run_command("s1", "./build products", timeout_s=1)).status == "completed"
     assert (await svc.run_command("s1", "./deploy shop-prod")).status == "blocked"
 
 
-async def test_approval_prompt_is_reported_and_not_answered(tmp_path):
+async def test_reading_a_protected_target_needs_no_confirmation(tmp_path):
+    svc, _ = make(tmp_path, confirm=no)
+    for command in [
+        "export AWS_PROFILE=shop-prod",
+        "aws sso login --profile shop-prod",
+        "AWS_PROFILE=shop-prod terraform plan -lock=false | grep -c prod",
+        "k9s --context shop-prod --readonly",
+        "terraform init -reconfigure && terraform plan -out=prod.tfplan",
+        "kubectl --context shop-prod get pods 2>&1 | sort",
+        "aws --profile shop-prod --region ap-northeast-2 eks describe-cluster --name shop-prod",
+        "terraform -chdir=live/prod plan",
+    ]:
+        assert (await svc.run_command("s1", command, timeout_s=1)).status == "completed", command
+    for command in ["echo x > prod.conf", "echo $(./deploy shop-prod)", "ls prod; ./deploy shop-prod"]:
+        assert (await svc.run_command("s1", command)).status == "blocked", command
+
+
+async def test_approval_prompt_is_answered_only_with_the_users_confirmation(tmp_path):
     svc, backend = make(tmp_path, confirm=yes)
     backend.scripts["terraform apply"] = Script(["Plan: 1 to add"], asks="  Enter a value: ", job="terraform")
     result = await svc.run_command("s1", "terraform apply", timeout_s=1)
     assert result.status == "waiting_for_input" and "Enter a value" in result.output
-    svc.confirm = None  # not consulted: the default policy denies outright
-    with pytest.raises(Blocked, match="approval prompt"):
+    svc.confirm = no
+    with pytest.raises(Blocked, match="approval prompt.*declined"):
         await svc.send_input("s1", "yes")
-    with pytest.raises(Blocked, match="approval prompt"):
-        await svc.send_key("s1", "enter")
     assert backend.sent == ["terraform apply\n"]
+    svc.confirm = cannot_ask
+    typed = await svc.send_input("s1", "yes")
+    assert typed["status"] == "awaiting_user" and backend.sent[-1] == "yes"
+    svc.confirm = yes  # a later approval does not submit what was left for the user
+    with pytest.raises(Blocked, match="waiting for the user's Enter"):
+        await svc.send_key("s1", "enter")
+    with pytest.raises(Blocked, match="waiting for the user's Enter"):
+        await svc.send_input("s1", "")
+    assert backend.sent[-1] == "yes"
     assert (await svc.send_key("s1", "ctrl-c"))["sent"] == "ctrl-c"
 
 

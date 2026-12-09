@@ -63,6 +63,15 @@ class StateStore:
         data.setdefault(session_id, {}).update(owned=True, owner=owner, title=title)
         self._save(data)
 
+    def pending(self, session_id: str) -> dict[str, Any] | None:
+        """Text typed for the user to submit: the line it is on and the text."""
+        return self._load().get(session_id, {}).get("pending")
+
+    def set_pending(self, session_id: str, pending: dict[str, Any] | None) -> None:
+        data = self._load()
+        data.setdefault(session_id, {})["pending"] = pending
+        self._save(data)
+
     def forget(self, session_id: str) -> None:
         data = self._load()
         if data.pop(session_id, None) is not None:

@@ -40,10 +40,12 @@ class Policy:
     write_unowned: bool = False
     # Reading sessions this tool did not open.
     read_unowned: bool = True
-    # Never typed.
+    # Never typed. Deleting files is left to the user.
     deny_patterns: list[str] = field(
         default_factory=lambda: [
-            r"\brm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*[rR][a-zA-Z]*\s+(-[a-zA-Z]+\s+)*(/|~|\$HOME)(\s|$)",
+            r"(^|[;&|(]\s*|\b(sudo|xargs|exec|command)\s+(-\S+\s+)*)(rm|rmdir|unlink|shred)\b",
+            r"\bfind\b.*\s-(delete|exec\s+rm)\b",
+            r"\bgit\s+clean\b",
             r"\bmkfs(\.\w+)?\b",
             r"\bdd\s+.*\bof=/dev/",
             r":\(\)\s*\{.*\};\s*:",
@@ -64,18 +66,30 @@ class Policy:
     protected_patterns: list[str] = field(
         default_factory=lambda: [r"(?i)(?<![a-z])prod(?![a-z])|production"]
     )
-    # Commands that only read are exempt from protected_patterns.
+    # Commands that only read run without confirmation, protected target or not.
+    # Every part of a pipeline or && chain has to match, after leading VAR=value words.
     read_only_patterns: list[str] = field(
         default_factory=lambda: [
-            r"^\s*(ls|cat|head|tail|less|grep|rg|find|pwd|cd|echo|which|whoami|date|env|printenv|df|du|ps|top|wc|stat|file|tree)\b",
-            r"^\s*git\s+(status|log|diff|show|branch|fetch|remote|rev-parse|ls-files)\b",
-            r"^\s*(kubectl|k)\s+(get|describe|logs|top|explain|version|config\s+(get-contexts|current-context|view))\b",
-            r"^\s*terraform\s+(plan|show|validate|fmt|version|providers|output|state\s+(list|show))\b",
-            r"^\s*aws\s+\S+\s+(describe|list|get)[\w-]*",
+            r"^(ls|cat|head|tail|less|grep|rg|find|pwd|cd|echo|which|whoami|date|env|printenv|df|du|ps|top|wc|stat|file|tree)\b",
+            r"^(sort|uniq|cut|tr|jq|yq|awk|column|true|sleep|clear|history|type|id|hostname|uname)\b",
+            r"^sed\b(?!.*\s-i)",
+            r"^(export|unset)\s+\w+(=\S*)?$",
+            r"^git\s+(status|log|diff|show|branch|fetch|remote|rev-parse|ls-files)\b",
+            r"^(kubectl|k)\s+(--?[\w-]+(=\S+|\s+[^-\s]\S*)?\s+)*(get|describe|logs|top|explain|version|api-resources|diff|auth\s+can-i|config\s+(get-contexts|current-context|view|use-context))\b",
+            r"^(kubectx|kubens)\b",
+            r"^k9s\b.*--readonly\b",
+            r"^helm\s+(--?[\w-]+(=\S+|\s+[^-\s]\S*)?\s+)*(list|ls|status|get|history|template|show|diff|version)\b",
+            r"^terraform\s+(-chdir=\S+\s+)?(plan|show|validate|fmt|version|providers|output|state\s+(list|show))\b",
+            r"^terraform\s+(-chdir=\S+\s+)?init\b(?!.*-migrate-state)",
+            r"^aws\s+(--?[\w-]+(=\S+|\s+[^-\s]\S*)?\s+)*[\w-]+\s+(describe|list|get)[\w-]*",
+            r"^aws\s+(--?[\w-]+(=\S+|\s+[^-\s]\S*)?\s+)*(sso\s+(login|logout)|configure\s+list|s3\s+ls)\b",
         ]
     )
     # What to do with an answer to a yes/no approval prompt.
-    approval_prompts: Verdict = "deny"
+    approval_prompts: Verdict = "confirm"
+    # When the client cannot show a confirmation: "type_only" leaves the text typed for the
+    # user to submit with Enter, "deny" refuses.
+    unconfirmed: Literal["type_only", "deny"] = "type_only"
     approval_prompt_patterns: list[str] = field(
         default_factory=lambda: [
             r"Enter a value:\s*$",
@@ -151,6 +165,18 @@ class Policy:
     def at_shell(self, info: SessionInfo) -> bool:
         return info.job.lstrip("-") in SHELLS
 
+    def _reads_only(self, command: str) -> bool:
+        if re.search(r"\$\(|`", command):  # a substitution can run anything
+            return False
+        parts = [part for part in re.split(r"\s*(?:&&|\|\||;|\|)\s*", command.strip()) if part]
+        for part in parts:
+            if re.search(r">(?!&|\s*/dev/null)", part):  # writes a file
+                return False
+            bare = re.sub(r"^(\w+=\S*\s+)+", "", part)
+            if not self._first(self.read_only_patterns, bare):
+                return False
+        return bool(parts)
+
     # -- checks ----------------------------------------------------------
 
     def check_write(self, info: SessionInfo) -> Decision:
@@ -178,7 +204,7 @@ class Policy:
             return Decision("deny", "the command matches a denied pattern")
         if self._first(self.confirm_patterns, command):
             return Decision("confirm", "the command changes state and needs the user's confirmation")
-        if self._first(self.read_only_patterns, command):
+        if self._reads_only(command):
             return ALLOW
         if self._first(self.protected_patterns, command):
             return Decision("confirm", "the command names a protected target")
@@ -196,7 +222,7 @@ class Policy:
             if self.approval_prompts != "allow":
                 return Decision(
                     self.approval_prompts,
-                    "the session is waiting at an approval prompt; answering it is the user's call",
+                    "the session is waiting at an approval prompt, which only the user can approve",
                 )
         if self.at_shell(info):
             return self.check_command(text, info)

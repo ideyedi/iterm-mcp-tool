@@ -21,7 +21,8 @@ from .policy import Decision, Policy
 from .redact import redact
 from .store import StateStore
 
-Confirmer = Callable[[str], Awaitable[bool]]
+# True: the user approved. False: the user declined. None: this front end cannot ask.
+Confirmer = Callable[[str], Awaitable[bool | None]]
 
 KEYS = {
     "ctrl-c": "\x03",
@@ -42,10 +43,14 @@ KEYS = {
 }
 
 TAIL_LINES = 12
+AWAITING = (
+    "Ask the user to press Enter there to approve it, or Ctrl-U to discard it, "
+    "and call wait_for once they have."
+)
 
 
-async def _refuse(_message: str) -> bool:
-    return False
+async def _refuse(_message: str) -> None:
+    return None
 
 
 @dataclass
@@ -150,16 +155,41 @@ class TerminalService:
 
     # -- guards ----------------------------------------------------------
 
-    async def _enforce(self, decision: Decision, action: str, session_id: str, text: str) -> None:
+    async def _enforce(self, decision: Decision, action: str, session_id: str, text: str) -> bool:
+        """True: send the text. False: only type it, and the user submits it with Enter."""
         if decision.verdict == "confirm":
             approved = await self.confirm(f"{decision.reason}\n\nsession: {session_id}\n{action}: {text}")
             self._audit(action, session_id, text=text, verdict="confirm", approved=approved)
             if approved:
-                return
-            raise Blocked(f"{decision.reason}; the user did not confirm it")
+                return True
+            if approved is None and self.policy.unconfirmed == "type_only":
+                return False
+            if approved is None:
+                raise Blocked(f"{decision.reason}; this client cannot ask the user to confirm it")
+            raise Blocked(f"{decision.reason}; the user declined it")
         if decision.verdict == "deny":
             self._audit(action, session_id, text=text, verdict="deny", reason=decision.reason)
             raise Blocked(decision.reason)
+        return True
+
+    async def _type_for_user(self, session_id: str, text: str) -> None:
+        await self.backend.send_text(session_id, text)
+        line = await self.backend.cursor_line(session_id)
+        self.store.set_pending(session_id, {"line": line, "text": text})
+
+    async def _nothing_pending(self, session_id: str, info: SessionInfo) -> None:
+        """Text left for the user to submit must not be submitted by a later call."""
+        pending = self.store.pending(session_id)
+        if not pending:
+            return
+        line = await self.backend.cursor_line(session_id)
+        shown, _ = await self.backend.read_lines(session_id, line, line)
+        if line == pending["line"] and shown and shown[-1].rstrip().endswith(pending["text"].rstrip()):
+            raise Blocked(
+                f"text typed earlier is still waiting for the user's Enter in the tab '{info.name}'; "
+                "only the user submits it (ctrl-u discards it)"
+            )
+        self.store.set_pending(session_id, None)
 
     async def _tail(self, session_id: str, lines: int = TAIL_LINES) -> str:
         end = await self.backend.cursor_line(session_id)
@@ -231,6 +261,7 @@ class TerminalService:
         context = self.policy.context_of(info)
         try:
             await self._enforce(self.policy.check_write(info), "run_command", session_id, command)
+            await self._nothing_pending(session_id, info)
             state = await self.backend.prompt_state(session_id)
             # A session without working shell integration can keep reporting a stale
             # "editing" prompt, so the foreground job has the final say.
@@ -239,9 +270,20 @@ class TerminalService:
                     f"the session is busy running '{info.job}'; wait for it, "
                     "or use send_input / send_key to talk to that program"
                 )
-            await self._enforce(self.policy.check_command(command, info), "run_command", session_id, command)
+            decision = self.policy.check_command(command, info)
+            submit = await self._enforce(decision, "run_command", session_id, command)
         except Blocked as exc:
             return RunResult("blocked", session_id, reason=str(exc), context=context)
+        if not submit:
+            self._audit("run_command", session_id, text=command, verdict="typed", context=context)
+            await self._type_for_user(session_id, command)
+            return RunResult(
+                "awaiting_user",
+                session_id,
+                reason=f"{decision.reason}. The command is typed in the tab '{info.name}' but not run. "
+                + AWAITING,
+                context=context,
+            )
 
         start_line = await self.backend.cursor_line(session_id)
         started = time.monotonic()
@@ -355,8 +397,17 @@ class TerminalService:
         """Type text into whatever is running in the session (a REPL, a prompt)."""
         info = await self._info(session_id)
         await self._enforce(self.policy.check_write(info), "send_input", session_id, text)
+        await self._nothing_pending(session_id, info)
         tail = await self._tail(session_id)
-        await self._enforce(self.policy.check_input(text, tail, info), "send_input", session_id, text)
+        decision = self.policy.check_input(text, tail, info)
+        if not await self._enforce(decision, "send_input", session_id, text):
+            self._audit("send_input", session_id, text=text, verdict="typed")
+            await self._type_for_user(session_id, text)
+            return {
+                "session_id": session_id,
+                "status": "awaiting_user",
+                "reason": f"{decision.reason}. The text is typed in the tab '{info.name}' but not sent. " + AWAITING,
+            }
         start_line = await self.backend.cursor_line(session_id)
         self._audit("send_input", session_id, text=text, verdict="allow")
         await self.backend.send_text(session_id, text + ("\n" if enter else ""))
@@ -372,10 +423,16 @@ class TerminalService:
             raise Blocked(f"unknown key '{key}'; use one of: {', '.join(sorted(KEYS))}")
         info = await self._info(session_id)
         await self._enforce(self.policy.check_write(info), "send_key", session_id, name)
+        if name in {"ctrl-c", "ctrl-u"}:
+            self.store.set_pending(session_id, None)
+        else:
+            await self._nothing_pending(session_id, info)
         if name in {"enter", "space", "tab"}:
             # Enter accepts the default answer of a prompt, so it is input.
             tail = await self._tail(session_id)
-            await self._enforce(self.policy.check_input("", tail, info), "send_key", session_id, name)
+            decision = self.policy.check_input("", tail, info)
+            if not await self._enforce(decision, "send_key", session_id, name):
+                raise Blocked(f"{decision.reason}; the user has to press {name} in the tab '{info.name}'")
         self._audit("send_key", session_id, text=name, verdict="allow")
         await self.backend.send_text(session_id, KEYS[name])
         await asyncio.sleep(self.timing.after_input_s)

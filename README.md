@@ -18,6 +18,7 @@ Claude Code·Claude Desktop 에 붙이는 방법은 [연동 가이드](docs/inte
 - `list_sessions` — 세션 목록과 작업 디렉터리, 호스트, 실행 중인 작업
 - `open_session` — 클라이언트 전용 탭 열기
 - `close_session` — 자기가 연 탭 닫기
+- `approve` — 승인이 필요하다고 돌아온 명령을 사용자 허용 뒤 실행
 - `run_command` — 명령을 실행하고 끝날 때까지 기다려 종료 코드와 출력을 돌려줌
 - `send_input` — REPL 같은 실행 중인 프로그램에 입력
 - `send_key` — Ctrl-C 같은 키 하나 보내기

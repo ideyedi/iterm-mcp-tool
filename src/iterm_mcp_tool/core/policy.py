@@ -87,9 +87,10 @@ class Policy:
     )
     # What to do with an answer to a yes/no approval prompt.
     approval_prompts: Verdict = "confirm"
-    # When the client cannot show a confirmation: "type_only" leaves the text typed for the
-    # user to submit with Enter, "deny" refuses.
-    unconfirmed: Literal["type_only", "deny"] = "type_only"
+    # When the client cannot show a confirmation: "ask_tool" has the caller repeat the text
+    # through approve, a call the client shows to the user; "type_only" leaves the text
+    # typed for the user to submit with Enter; "deny" refuses.
+    unconfirmed: Literal["ask_tool", "type_only", "deny"] = "ask_tool"
     approval_prompt_patterns: list[str] = field(
         default_factory=lambda: [
             r"Enter a value:\s*$",

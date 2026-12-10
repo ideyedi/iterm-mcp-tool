@@ -92,7 +92,17 @@ iterm MCP 도구로 전용 탭을 열어 실행한다. 승인 프롬프트에는
 
 ### 권한 설정
 
-읽기 도구(`list_sessions`, `read_output`, `wait_for`)는 자동 허용하고, 쓰기 도구(`run_command`, `send_input`, `send_key`, `close_session`)는 매번 묻게 두기를 권한다. 도구의 가드와 클라이언트의 승인은 서로 다른 층이고, 둘 다 있는 편이 안전하다.
+`approve` 의 권한 창이 상태 변경 명령의 승인 창이다. 이 도구는 매번 사용자에게 묻도록 표시(`anthropic/requiresUserInteraction`)돼 있어서, Claude Code 는 자동 허용 모드에서도 호출마다 창을 띄운다. 이 표시를 모르는 클라이언트를 쓰거나 한 겹 더 두려면 `~/.claude/settings.json` 에 규칙을 넣는다.
+
+```json
+{
+  "permissions": {
+    "ask": ["mcp__iterm__approve"]
+  }
+}
+```
+
+나머지는 가드가 걸러 주므로 자동 허용해도 된다. 조회가 아닌 명령은 `run_command` 에서 실행되지 않고 `needs_approval` 로 돌아온다.
 
 ## 3. 쓰는 흐름
 
@@ -102,7 +112,7 @@ iterm MCP 도구로 전용 탭을 열어 실행한다. 승인 프롬프트에는
    - `running` — 시간 안에 안 끝났다. `wait_for` 로 기다린다.
    - `waiting_for_input` — 프로그램이 묻고 멈췄다. 사람이 답할지 정한다.
    - `blocked` — 가드가 막았다. `reason` 에 이유가 있다.
-   - `awaiting_user` — 확인이 필요한데 클라이언트가 확인 창을 띄우지 못했다. 명령을 탭에 입력만 해 두었으니 사용자가 그 탭에서 Enter 를 누르면 실행되고, Ctrl-U 로 지우면 취소된다. 그 뒤 `wait_for` 로 결과를 받는다.
+   - `needs_approval` — 사용자 승인이 필요하다. 같은 `session_id` 와 글자로 `approve` 를 부르면 앱이 그 호출을 사용자에게 보여 주고, 허용하면 실행된다.
    - 출력이 페이저(less 등)로 열리지 않게 전용 탭에는 `PAGER=cat`, `AWS_PAGER=` 같은 환경 변수를 넣어 둔다. 그래도 페이저가 열리면 첫 화면을 읽고 `q` 로 닫은 뒤 `completed` 로 돌려주며 `reason` 에 그 사실을 적는다.
 3. REPL 은 `run_command` 로 띄우고 `send_input` 으로 대화한다.
 4. 일이 끝나면 `close_session` 으로 탭을 닫는다. 프로그램이 실행 중이면 막히고, `force` 를 주면 그 프로그램째 닫는다. 자기가 연 탭만 닫을 수 있다.
@@ -133,7 +143,9 @@ icon = "~/Pictures/codex.png"
 | 바로 통과 | 조회 명령. 보호 대상이어도 통과한다 | `terraform plan`, `kubectl get`, `aws … describe-*`, `aws sso login`, `k9s --readonly`, `export AWS_PROFILE=…` |
 
 - 조회로 인정되려면 파이프·`&&` 로 이은 모든 부분이 조회 명령이어야 한다. 앞에 붙은 `VAR=값` 과 `--context` 같은 옵션은 건너뛰고 본다. 파일로 리다이렉트하거나 `$( )` 를 쓰면 조회로 보지 않는다.
-- 사용자 승인은 MCP 의 elicitation 으로 묻는다. 클라이언트가 이를 지원하지 않으면 명령을 탭에 입력만 하고 Enter 는 사용자에게 맡긴다(`unconfirmed = "type_only"`). 입력해 둔 글자는 이후 호출이 대신 제출하지 못한다.
+- 사용자 승인은 MCP 의 elicitation 으로 묻는다. 클라이언트가 이를 지원하지 않으면 `needs_approval` 을 돌려주고, 같은 글자로 `approve` 도구를 부르게 한다. 그 호출에 뜨는 클라이언트의 권한 창이 승인 창 역할을 한다. 승인 하나는 한 번만 쓰이고 10분이 지나면 무효다.
+- `approve` 는 클라이언트가 매번 묻도록 표시돼 있다. 클라이언트가 이 표시를 따르지 않고 자동 허용하면 승인 없이 통과하므로, "권한 설정"의 규칙으로 한 겹 더 둘 수 있다.
+- 승인을 탭에서 받고 싶으면 `unconfirmed = "type_only"` 로 바꾼다. 명령을 탭에 입력만 하고(`awaiting_user`) 사용자가 Enter 를 누르면 실행된다.
 - 삭제는 승인으로도 통과하지 않는다. 사용자가 직접 한다.
 
 기본값은 `~/.config/iterm-mcp-tool/policy.toml` 로 덮어쓴다. 적지 않은 키는 기본값이 유지되고, 모르는 키가 있으면 서버가 오류를 낸다.
@@ -145,8 +157,8 @@ protected_patterns = ['(?i)(?<![a-z])prod(?![a-z])|production']
 # 승인 프롬프트에 답하는 것: "confirm"(기본, 사용자 승인 뒤 입력) | "deny" | "allow"
 approval_prompts = "confirm"
 
-# 확인 창을 띄울 수 없을 때: "type_only"(기본, 입력만 하고 Enter 는 사용자) | "deny"
-unconfirmed = "type_only"
+# 확인 창을 띄울 수 없을 때: "ask_tool"(기본, approve 호출의 권한 창으로 승인) | "type_only" | "deny"
+unconfirmed = "ask_tool"
 
 # 사용자가 연 세션에도 쓰기 허용 (기본 false)
 write_unowned = false
@@ -199,5 +211,6 @@ iterm2_print_user_vars() {
 | `exit_code` 가 항상 `null` | 전용 프로파일(`iterm-mcp-tool`)로 열린 탭인지, SSH 원격이라면 원격에 셸 통합이 있는지 |
 | `this session ... is read-only` | 이 클라이언트가 `open_session` 으로 연 세션에 입력해야 한다 |
 | `the session is busy running ...` | 실행 중인 프로그램이 있다. `wait_for` 로 기다리거나 `send_key` 로 멈춘다 |
-| 확인 창 없이 `awaiting_user` 만 돌아옴 | 클라이언트가 elicitation 을 지원하지 않는다. 탭에서 Enter 로 승인한다 |
+| `approve` 가 묻지 않고 실행됨 | 클라이언트가 매번 묻기 표시를 따르지 않는다. 권한 설정에 `mcp__iterm__approve` 를 `ask` 로 넣는다 |
+| `nothing is waiting for approval` | 원래 호출을 먼저 하지 않았거나, 글자가 다르거나, 10분이 지났다 |
 | `the user declined it` | 확인 창에서 거절했다 |

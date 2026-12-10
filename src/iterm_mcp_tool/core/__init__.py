@@ -1,4 +1,4 @@
-from .models import Blocked, BackendUnavailable, RunResult, SessionInfo, SessionNotFound, TerminalError
+from .models import Blocked, BackendUnavailable, NeedsApproval, RunResult, SessionInfo, SessionNotFound, TerminalError
 from .policy import Policy
 from .service import TerminalService, Timing
 from .store import StateStore
@@ -6,6 +6,7 @@ from .store import StateStore
 __all__ = [
     "BackendUnavailable",
     "Blocked",
+    "NeedsApproval",
     "Policy",
     "RunResult",
     "SessionInfo",

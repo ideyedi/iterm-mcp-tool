@@ -10,14 +10,15 @@ from mcp_types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from . import build_service
-from .core import TerminalError, TerminalService
+from .core import NeedsApproval, RunResult, TerminalError, TerminalService
 
 INSTRUCTIONS = """\
 Controls iTerm2 sessions by id. Call open_session once and run commands there, and close_session when the work is done; sessions the \
 user opened are read-only. run_command waits for the command to end and returns its exit code \
 and output. When it returns status 'running', call wait_for; when 'waiting_for_input', read the \
-prompt and decide with the user; when 'awaiting_user', the text is typed but not sent, so ask the \
-user to press Enter in that tab and then call wait_for. A 'blocked' result is final: tell the user what was refused \
+prompt and decide with the user; when 'needs_approval', call approve with the same session_id and text, which the app \
+shows to the user; when 'awaiting_user', the text is typed but not sent, so ask the user to press \
+Enter in that tab and then call wait_for. A 'blocked' result is final: tell the user what was refused \
 and why, and do not retry it another way. Deleting files (rm) is always refused. Secrets are the user's to type; state-changing \
 commands and answers to approval prompts go through only with the user's confirmation."""
 
@@ -28,6 +29,8 @@ _service: TerminalService | None = None
 
 READ = ToolAnnotations(read_only_hint=True)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=True)
+# Claude Code shows the permission prompt for such a tool on every call, in every permission mode.
+ASK_EVERY_TIME = {"anthropic/requiresUserInteraction": True}
 
 
 class _Confirm(BaseModel):
@@ -64,6 +67,8 @@ async def _call(ctx: Context, coro_factory: Any) -> Any:
     try:
         service().client = _client_name(ctx)
         return await coro_factory()
+    except NeedsApproval as exc:
+        return {"status": "needs_approval", "reason": str(exc)}
     except TerminalError as exc:
         return {"status": "blocked", "reason": str(exc)}
     finally:
@@ -115,6 +120,20 @@ async def run_command(
 
     async def run() -> Any:
         return (await service().run_command(session_id, command, timeout_s, max_lines)).to_dict()
+
+    return await _call(ctx, run)
+
+
+@server.tool(annotations=WRITE, meta=ASK_EVERY_TIME)
+async def approve(ctx: Context, session_id: str, text: str) -> Any:
+    """Run the command or input that came back as 'needs_approval'. The app shows this call to the user to allow or deny.
+
+    text must be exactly what was refused. Never call this for text the user has not seen in that refusal.
+    """
+
+    async def run() -> Any:
+        result = await service().approve(session_id, text)
+        return result.to_dict() if isinstance(result, RunResult) else result
 
     return await _call(ctx, run)
 

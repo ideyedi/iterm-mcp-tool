@@ -72,6 +72,15 @@ class StateStore:
         data.setdefault(session_id, {})["pending"] = pending
         self._save(data)
 
+    def request(self, session_id: str) -> dict[str, Any] | None:
+        """The action that waits for an approve call: action, text, args, ts."""
+        return self._load().get(session_id, {}).get("request")
+
+    def set_request(self, session_id: str, request: dict[str, Any] | None) -> None:
+        data = self._load()
+        data.setdefault(session_id, {})["request"] = request
+        self._save(data)
+
     def forget(self, session_id: str) -> None:
         data = self._load()
         if data.pop(session_id, None) is not None:

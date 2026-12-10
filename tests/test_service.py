@@ -2,7 +2,7 @@ import pytest
 
 from iterm_mcp_tool.core import Policy, StateStore, TerminalService, Timing
 from iterm_mcp_tool.core.look import look_for
-from iterm_mcp_tool.core.models import Blocked
+from iterm_mcp_tool.core.models import Blocked, NeedsApproval
 
 from .fake import FakeBackend, Script
 
@@ -70,13 +70,31 @@ async def test_state_changing_command_needs_confirmation(tmp_path):
 
 
 async def test_without_a_way_to_ask_the_command_is_typed_for_the_user(tmp_path):
-    svc, backend = make(tmp_path)
+    svc, backend = make(tmp_path, unconfirmed="type_only")
     result = await svc.run_command("s1", "terraform apply")
     assert result.status == "awaiting_user" and "press Enter" in result.reason
     assert backend.sent == ["terraform apply"]  # no newline: the user submits it
     svc, backend = make(tmp_path, unconfirmed="deny")
     result = await svc.run_command("s1", "terraform apply")
     assert result.status == "blocked" and "cannot ask" in result.reason and backend.sent == []
+
+
+async def test_without_a_way_to_ask_the_action_waits_for_an_approve_call(tmp_path):
+    svc, backend = make(tmp_path)
+    backend.scripts["terraform apply"] = Script(["Plan: 1 to add"], asks="  Enter a value: ", job="terraform")
+    result = await svc.run_command("s1", "terraform apply", timeout_s=1)
+    assert result.status == "needs_approval" and backend.sent == []
+    with pytest.raises(Blocked, match="nothing is waiting"):
+        await svc.approve("s1", "terraform destroy")
+    assert (await svc.approve("s1", "terraform apply")).status == "waiting_for_input"
+    with pytest.raises(Blocked, match="nothing is waiting"):  # one approval, one run
+        await svc.approve("s1", "terraform apply")
+    with pytest.raises(NeedsApproval):
+        await svc.send_input("s1", "yes")
+    await svc.approve("s1", "yes")
+    assert backend.sent == ["terraform apply\n", "yes\n"]
+    for command in ["rm -rf build"]:
+        assert (await svc.run_command("s1", command)).status == "blocked"  # never offered for approval
 
 
 async def test_protected_context_guards_writes_but_not_reads(tmp_path):
@@ -120,7 +138,7 @@ async def test_approval_prompt_is_answered_only_with_the_users_confirmation(tmp_
     with pytest.raises(Blocked, match="approval prompt.*declined"):
         await svc.send_input("s1", "yes")
     assert backend.sent == ["terraform apply\n"]
-    svc.confirm = cannot_ask
+    svc.confirm, svc.policy.unconfirmed = cannot_ask, "type_only"
     typed = await svc.send_input("s1", "yes")
     assert typed["status"] == "awaiting_user" and backend.sent[-1] == "yes"
     svc.confirm = yes  # a later approval does not submit what was left for the user

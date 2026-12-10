@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 PromptState = Literal["editing", "running", "finished", "unknown"]
-RunStatus = Literal["completed", "running", "waiting_for_input", "awaiting_user", "blocked"]
+RunStatus = Literal["completed", "running", "waiting_for_input", "needs_approval", "awaiting_user", "blocked"]
 
 
 class TerminalError(Exception):
@@ -23,6 +23,10 @@ class SessionNotFound(TerminalError):
 
 class Blocked(TerminalError):
     """A guard refused the action."""
+
+
+class NeedsApproval(TerminalError):
+    """The action waits for the user to allow an approve call."""
 
 
 @dataclass

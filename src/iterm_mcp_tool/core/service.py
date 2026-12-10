@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from .backend import TerminalBackend
 from .look import look_for
-from .models import Blocked, RunResult, SessionInfo
+from .models import Blocked, NeedsApproval, RunResult, SessionInfo
 from .output import clip, filter_lines, strip_trailing_blank
 from .policy import Decision, Policy
 from .redact import redact
@@ -43,6 +43,8 @@ KEYS = {
 }
 
 TAIL_LINES = 12
+# How long an action waits for its approve call.
+APPROVAL_TTL_S = 600
 AWAITING = (
     "Ask the user to press Enter there to approve it, or Ctrl-U to discard it, "
     "and call wait_for once they have."
@@ -79,6 +81,8 @@ class TerminalService:
     timing: Timing = field(default_factory=Timing)
     # Name of the calling client. Sessions belong to the client that opened them.
     client: str = ""
+    # (session, action, text) an approve call is carrying through the guards right now.
+    _approved: tuple[str, str, str] | None = field(default=None, repr=False)
 
     # -- sessions --------------------------------------------------------
 
@@ -155,15 +159,33 @@ class TerminalService:
 
     # -- guards ----------------------------------------------------------
 
-    async def _enforce(self, decision: Decision, action: str, session_id: str, text: str) -> bool:
+    async def _enforce(
+        self,
+        decision: Decision,
+        action: str,
+        session_id: str,
+        text: str,
+        args: dict[str, Any] | None = None,
+    ) -> bool:
         """True: send the text. False: only type it, and the user submits it with Enter."""
         if decision.verdict == "confirm":
+            if self._approved == (session_id, action, text):
+                self._audit(action, session_id, text=text, verdict="confirm", approved="approve call")
+                return True
             approved = await self.confirm(f"{decision.reason}\n\nsession: {session_id}\n{action}: {text}")
             self._audit(action, session_id, text=text, verdict="confirm", approved=approved)
             if approved:
                 return True
             if approved is None and self.policy.unconfirmed == "type_only":
                 return False
+            if approved is None and self.policy.unconfirmed == "ask_tool":
+                self.store.set_request(
+                    session_id, {"action": action, "text": text, "args": args or {}, "ts": time.time()}
+                )
+                raise NeedsApproval(
+                    f"{decision.reason}. Call approve with this session_id and exactly this text; "
+                    "the app shows that call to the user, who allows or denies it"
+                )
             if approved is None:
                 raise Blocked(f"{decision.reason}; this client cannot ask the user to confirm it")
             raise Blocked(f"{decision.reason}; the user declined it")
@@ -271,7 +293,11 @@ class TerminalService:
                     "or use send_input / send_key to talk to that program"
                 )
             decision = self.policy.check_command(command, info)
-            submit = await self._enforce(decision, "run_command", session_id, command)
+            submit = await self._enforce(
+                decision, "run_command", session_id, command, {"timeout_s": timeout_s, "max_lines": max_lines}
+            )
+        except NeedsApproval as exc:
+            return RunResult("needs_approval", session_id, reason=str(exc), context=context)
         except Blocked as exc:
             return RunResult("blocked", session_id, reason=str(exc), context=context)
         if not submit:
@@ -400,7 +426,7 @@ class TerminalService:
         await self._nothing_pending(session_id, info)
         tail = await self._tail(session_id)
         decision = self.policy.check_input(text, tail, info)
-        if not await self._enforce(decision, "send_input", session_id, text):
+        if not await self._enforce(decision, "send_input", session_id, text, {"enter": enter}):
             self._audit("send_input", session_id, text=text, verdict="typed")
             await self._type_for_user(session_id, text)
             return {
@@ -416,6 +442,25 @@ class TerminalService:
         out, truncated, _ = await self._collect(session_id, start_line, end, max_lines)
         self.store.set_cursor(session_id, end)
         return {"session_id": session_id, "output": out, "truncated": truncated}
+
+    async def approve(self, session_id: str, text: str) -> Any:
+        """Carry out the action that needed confirmation. The front end shows this call to the user."""
+        request = self.store.request(session_id)
+        if not request or request["text"] != text or time.time() - request["ts"] > APPROVAL_TTL_S:
+            raise Blocked(
+                "nothing is waiting for approval in this session with exactly this text; "
+                "make the original call first"
+            )
+        self.store.set_request(session_id, None)
+        self._approved = (session_id, request["action"], text)
+        try:
+            if request["action"] == "run_command":
+                return await self.run_command(session_id, text, **request["args"])
+            if request["action"] == "send_input":
+                return await self.send_input(session_id, text, **request["args"])
+            return await self.send_key(session_id, text)
+        finally:
+            self._approved = None
 
     async def send_key(self, session_id: str, key: str) -> dict[str, Any]:
         name = key.strip().lower()

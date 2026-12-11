@@ -25,6 +25,8 @@ Claude Code·Claude Desktop 에 붙이는 방법은 [연동 가이드](docs/inte
 - `read_output` — 마지막으로 읽은 뒤 늘어난 출력 읽기
 - `wait_for` — 명령 종료, 출력 멈춤, 패턴 등장 중 하나를 기다리기
 
+같은 기능을 셸 명령 `iterm-tool` 로도 쓴다.
+
 ## 빠른 시작
 
 iTerm2 와 [uv](https://docs.astral.sh/uv/) 가 필요하다. iTerm2 에서 Settings > General > Magic > Enable Python API 를 켠 뒤 서버를 띄운다.

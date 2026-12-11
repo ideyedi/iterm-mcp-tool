@@ -13,6 +13,7 @@ dependencies = [
 
 [project.scripts]
 iterm-mcp-tool = "iterm_mcp_tool.mcp_server:main"
+iterm-tool = "iterm_mcp_tool.cli:main"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -138,15 +138,22 @@ icon = "~/Pictures/codex.png"
 
 | 판정 | 대상 | 예 |
 |---|---|---|
-| 금지 | 파일 삭제, 디스크 파괴, 비밀값 프롬프트에 입력 | `rm`, `rmdir`, `find … -delete`, `git clean`, `mkfs`, `dd of=/dev/…` |
-| 사용자 승인 | 상태를 바꾸는 명령, 보호 대상을 향한 조회 아닌 명령, 승인 프롬프트에 답하기 | `terraform apply`, `kubectl delete`, `helm upgrade`, `Enter a value:` 에 `yes` |
+| 금지 | 파일 삭제, 디스크 파괴, 히스토리 재실행, 비밀값 프롬프트에 입력, 줄바꿈·탭·제어 문자가 든 입력 | `rm`(경로·따옴표·감싸기와 무관), `git rm`, `aws s3 rm`/`rb`, `s3 sync --delete`, `find … -delete`, `git clean`, `shutil.rmtree`, `!!`, `!kub`, `r`, `mkfs` |
+| 사용자 승인 | 상태를 바꾸는 명령, 보호 대상에서 조회가 아닌 명령·프로그램 입력, 승인 프롬프트에 답하기, 비밀값을 출력하는 조회 | `terraform apply`, `kubectl apply`, `helm upgrade`, `terraform state rm`, `Enter a value:` 에 `yes`, `get-secret-value`, `kubectl get secret -o yaml`, `env` |
 | 바로 통과 | 조회 명령. 보호 대상이어도 통과한다 | `terraform plan`, `kubectl get`, `aws … describe-*`, `aws sso login`, `k9s --readonly`, `export AWS_PROFILE=…` |
 
-- 조회로 인정되려면 파이프·`&&` 로 이은 모든 부분이 조회 명령이어야 한다. 앞에 붙은 `VAR=값` 과 `--context` 같은 옵션은 건너뛰고 본다. 파일로 리다이렉트하거나 `$( )` 를 쓰면 조회로 보지 않는다.
-- 사용자 승인은 MCP 의 elicitation 으로 묻는다. 클라이언트가 이를 지원하지 않으면 `needs_approval` 을 돌려주고, 같은 글자로 `approve` 도구를 부르게 한다. 그 호출에 뜨는 클라이언트의 권한 창이 승인 창 역할을 한다. 승인 하나는 한 번만 쓰이고 10분이 지나면 무효다.
+- 명령은 셸처럼 나눠 본다. 따옴표·이스케이프를 풀고(`r''m` 은 `rm`), `;`·`|`·`&`·`&&`·`||` 로 나눈 모든 부분이 조회 명령이어야 조회로 인정한다. 프로그램 이름은 경로를 떼고 본다(`/bin/rm` 은 `rm`).
+- 실행할 때 글자가 만들어지는 명령(`$`, 백틱, `<( )`), 묶음(`( )`, `{ }`, zsh 글롭 한정자), 백그라운드 실행(`&`), 파일로 리다이렉트는 조회로 보지 않는다. 프로그램 이름 자리에 `$` 가 오면 금지다.
+- 앞에 붙은 `VAR=값` 은 `AWS_PROFILE`·`LANG` 같은 몇 가지만 조회로 인정한다. `PATH=`, `KUBECONFIG=`, `GIT_*` 는 실행되는 프로그램을 바꿀 수 있어서다.
+- 조회 프로그램이라도 다른 프로그램을 띄우거나 파일을 쓰는 옵션은 조회로 보지 않는다(`find -exec`, `awk -f`·`system()`, `sed w`·`-i`, `rg --pre`, `helm --post-renderer`, `git --output`, `terraform init -force-copy`).
+- 사용자 승인은 MCP 의 elicitation 으로 묻는다. 클라이언트가 이를 지원하지 않으면 `needs_approval` 을 돌려주고, 같은 글자로 `approve` 도구를 부르게 한다. 그 호출에 뜨는 클라이언트의 권한 창이 승인 창 역할을 한다.
+- 승인 하나는 한 번만 쓰인다. 10분이 지나거나, 그사이 다른 호출이 오거나, 화면(실행 중인 프로그램과 마지막 줄)이 바뀌면 무효다.
 - `approve` 는 클라이언트가 매번 묻도록 표시돼 있다. 클라이언트가 이 표시를 따르지 않고 자동 허용하면 승인 없이 통과하므로, "권한 설정"의 규칙으로 한 겹 더 둘 수 있다.
 - 승인을 탭에서 받고 싶으면 `unconfirmed = "type_only"` 로 바꾼다. 명령을 탭에 입력만 하고(`awaiting_user`) 사용자가 Enter 를 누르면 실행된다.
 - 삭제는 승인으로도 통과하지 않는다. 사용자가 직접 한다.
+- 한 번에 명령 하나다. 줄바꿈이 든 명령은 두 번째 줄이 검사 없이 실행되므로 막는다.
+- `send_input(enter=False)` 로 나눠 보낸 글자는 이어 붙인 한 줄로 검사하고, Enter 는 그 줄을 검사한다. 셸에서는 위·아래·좌우·탭 키를 받지 않는다(히스토리·자동 완성은 가드가 볼 수 없다). 셸 명령은 `run_command` 로 통째로 보낸다.
+- REPL·편집기·페이저에 넣는 글자도 검사한다. 삭제 함수는 금지, 명령 실행(`os.system`, `subprocess`, vim `:!`)은 승인이다. 보호 대상 세션에서는 프로그램 입력 모두 승인을 받는다. 프로그램이 아직 입력을 기다리지 않을 때 미리 보내는 글자도 승인을 받는다(나중에 뜰 승인 프롬프트에 먼저 답하는 것을 막는다).
 
 기본값은 `~/.config/iterm-mcp-tool/policy.toml` 로 덮어쓴다. 적지 않은 키는 기본값이 유지되고, 모르는 키가 있으면 서버가 오류를 낸다.
 
@@ -180,7 +187,29 @@ write_unowned = false
 전체 키와 기본값은 [`core/policy.py`](../src/iterm_mcp_tool/core/policy.py) 의 `Policy` 에 있다.
 
 
-## 5. 세션 컨텍스트 알려 주기
+## 5. 셸에서 쓰기 (CLI)
+
+같은 라이브러리와 가드를 셸 명령으로도 쓴다. 호출마다 새 프로세스지만 소유 탭과 읽은 위치는 상태 파일에 있어 이어진다.
+
+```bash
+uv run --directory /path/to/iterm-mcp-tool iterm-tool open my-work
+```
+
+| 명령 | 하는 일 |
+|---|---|
+| `list` | 세션 목록. `*` 는 이 CLI 가 연 탭 |
+| `open [이름]` | 탭 열기. 세션 ID 를 출력 |
+| `run ID "명령"` | 실행하고 기다림. 종료 코드를 그대로 돌려줌 |
+| `read ID`, `wait ID` | 새 출력 읽기, 끝날 때까지 기다리기 |
+| `send ID "글자"`, `key ID 키` | 실행 중인 프로그램에 입력 |
+| `close ID [--force]` | 탭 닫기 |
+
+- 확인이 필요한 명령은 제어 터미널(`/dev/tty`)에서 y/N 으로 묻는다. 파이프(`yes |`)로는 답할 수 없고, 터미널이 없는 곳(스크립트, 에이전트의 셸)에서는 거부된다.
+- CLI 는 `cli` 라는 클라이언트로 동작한다. MCP 로 연 탭에는 쓰지 못한다.
+- 종료 코드: 명령의 종료 코드, 막힘 3, 아직 실행 중·입력 대기 4.
+- `--json` 을 주면 결과를 JSON 으로 출력한다.
+
+## 6. 세션 컨텍스트 알려 주기
 
 가드는 명령 글자만으로는 지금 셸이 어느 클러스터·계정을 보고 있는지 모른다. 셸이 iTerm2 사용자 변수로 알려 주면 그 값도 `protected_patterns` 와 대조하고, 결과의 `context` 에 함께 돌려준다.
 
@@ -196,14 +225,14 @@ iterm2_print_user_vars() {
 
 다른 이름의 변수를 쓰려면 `policy.toml` 의 `context_vars` 에 이름을 넣는다.
 
-## 6. 상태와 로그
+## 7. 상태와 로그
 
 `~/.local/state/iterm-mcp-tool/` 에 둔다.
 
 - `sessions.json` — 도구가 연 세션과 세션별로 마지막으로 읽은 위치
 - `audit.jsonl` — 입력한 명령과 가드 판정. 비밀값 모양은 가려서 적는다. 5 MB 를 넘으면 `audit.jsonl.1` 로 넘기고 3개까지 두며, 30일 지난 기록은 지운다. `policy.toml` 의 `audit_max_mb`, `audit_keep_files`, `audit_keep_days` 로 바꾼다(`audit_keep_days = 0` 은 기간 제한 없음)
 
-## 7. 문제 해결
+## 8. 문제 해결
 
 | 증상 | 확인할 것 |
 |---|---|

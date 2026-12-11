@@ -100,7 +100,7 @@ async def test_without_a_way_to_ask_the_action_waits_for_an_approve_call(tmp_pat
 async def test_protected_context_guards_writes_but_not_reads(tmp_path):
     backend = FakeBackend(user_vars={"kube_context": "eks-prod-main"})
     svc, backend = make(tmp_path, backend, confirm=no)
-    blocked = await svc.run_command("s1", "kubectl apply -f x.yaml")
+    blocked = await svc.run_command("s1", "make deploy")
     assert blocked.status == "blocked" and "kube_context" in blocked.reason
     assert blocked.context["kube_context"] == "eks-prod-main"
     assert (await svc.run_command("s1", "kubectl get pods", timeout_s=1)).status == "completed"
@@ -313,3 +313,54 @@ def test_policy_file_rejects_unknown_keys(tmp_path):
     path.write_text("write_unowned_typo = true\n")
     with pytest.raises(ValueError, match="unknown policy keys"):
         Policy.load(path)
+
+
+async def test_a_line_cannot_be_built_in_pieces(tmp_path):
+    svc, backend = make(tmp_path, confirm=no)
+    with pytest.raises(Blocked, match="history"):  # "r" alone reruns the last command
+        await svc.send_input("s1", "r", enter=False)
+    # Pieces are judged as one line, so the second piece is refused.
+    await svc.send_input("s1", "ls -l", enter=False)
+    with pytest.raises(Blocked, match="denied pattern"):
+        await svc.send_input("s1", " ; rm -rf x", enter=False)
+    result = await svc.run_command("s1", "kubectl apply -f x.yaml")
+    assert result.status == "blocked" and "appended" in result.reason
+    await svc.send_key("s1", "ctrl-u")
+    assert (await svc.run_command("s1", "echo ok", timeout_s=1)).status != "blocked"
+
+
+async def test_history_and_completion_keys_are_refused_at_a_shell(tmp_path):
+    svc, backend = make(tmp_path)
+    for key in ["up", "down", "tab", "left"]:
+        with pytest.raises(Blocked, match="run_command"):
+            await svc.send_key("s1", key)
+    assert backend.sent == []
+
+
+async def test_enter_submits_the_line_it_was_given(tmp_path):
+    backend = FakeBackend(user_vars={"kube_context": "shop-prod"})
+    svc, backend = make(tmp_path, backend, confirm=cannot_ask)
+    svc.store.set_partial("s1", "make deploy")  # as left by send_input(enter=False) after approval
+    with pytest.raises(NeedsApproval, match="enter submits: make deploy"):
+        await svc.send_key("s1", "enter")
+
+
+async def test_an_approval_is_used_once_and_only_on_the_same_screen(tmp_path):
+    svc, backend = make(tmp_path, confirm=cannot_ask)
+    assert (await svc.run_command("s1", "terraform apply", timeout_s=1)).status == "needs_approval"
+    backend.lines.append("something else on screen")
+    with pytest.raises(Blocked, match="changed since"):
+        await svc.approve("s1", "terraform apply")
+    # A new call drops the waiting request.
+    assert (await svc.run_command("s1", "terraform apply", timeout_s=1)).status == "needs_approval"
+    await svc.run_command("s1", "echo hi", timeout_s=1)
+    with pytest.raises(Blocked, match="nothing is waiting"):
+        await svc.approve("s1", "terraform apply")
+
+
+async def test_a_client_without_a_name_does_not_own_named_tabs(tmp_path):
+    svc, _ = make(tmp_path, owned=False)
+    svc.store.set_owned("s1", "codex")
+    svc.client = ""
+    with pytest.raises(Blocked, match="another client"):
+        await svc.send_key("s1", "ctrl-c")

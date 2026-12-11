@@ -81,6 +81,17 @@ class StateStore:
         data.setdefault(session_id, {})["request"] = request
         self._save(data)
 
+    def partial(self, session_id: str) -> str | None:
+        """Text sent without Enter that is still on the input line."""
+        return self._load().get(session_id, {}).get("partial")
+
+    def set_partial(self, session_id: str, text: str | None) -> None:
+        data = self._load()
+        if data.get(session_id, {}).get("partial") == text:
+            return
+        data.setdefault(session_id, {})["partial"] = text
+        self._save(data)
+
     def forget(self, session_id: str) -> None:
         data = self._load()
         if data.pop(session_id, None) is not None:

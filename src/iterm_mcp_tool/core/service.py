@@ -45,6 +45,10 @@ KEYS = {
 TAIL_LINES = 12
 # How long an action waits for its approve call.
 APPROVAL_TTL_S = 600
+# Keys that put text on the line, or move within it, in ways the guard does not follow.
+LINE_EDIT_KEYS = {"up", "down", "left", "right", "tab"}
+# The partial line after such a key.
+UNKNOWN_LINE = "\x00unknown"
 AWAITING = (
     "Ask the user to press Enter there to approve it, or Ctrl-U to discard it, "
     "and call wait_for once they have."
@@ -101,8 +105,9 @@ class TerminalService:
         info.owner = owner or ""
         # The terminal reports whatever the shell last put in the name; ours is the one given at open.
         info.name = self.store.title(info.session_id) or info.name
-        # A record or a caller without a client name predates per-client ownership.
-        info.owned = owner is not None and (not owner or not self.client or owner == self.client)
+        # A record without a client name predates per-client ownership. A caller without a
+        # name owns only those, so a client that hides its name cannot take others' tabs.
+        info.owned = owner is not None and (not owner or owner == self.client)
         return info
 
     async def open_session(self, name: str = "") -> SessionInfo:
@@ -170,6 +175,7 @@ class TerminalService:
         """True: send the text. False: only type it, and the user submits it with Enter."""
         if decision.verdict == "confirm":
             if self._approved == (session_id, action, text):
+                self._approved = None  # one approval, one use
                 self._audit(action, session_id, text=text, verdict="confirm", approved="approve call")
                 return True
             approved = await self.confirm(f"{decision.reason}\n\nsession: {session_id}\n{action}: {text}")
@@ -180,7 +186,14 @@ class TerminalService:
                 return False
             if approved is None and self.policy.unconfirmed == "ask_tool":
                 self.store.set_request(
-                    session_id, {"action": action, "text": text, "args": args or {}, "ts": time.time()}
+                    session_id,
+                    {
+                        "action": action,
+                        "text": text,
+                        "args": args or {},
+                        "ts": time.time(),
+                        "screen": await self._screen_mark(session_id),
+                    },
                 )
                 raise NeedsApproval(
                     f"{decision.reason}. Call approve with this session_id and exactly this text; "
@@ -193,6 +206,17 @@ class TerminalService:
             self._audit(action, session_id, text=text, verdict="deny", reason=decision.reason)
             raise Blocked(decision.reason)
         return True
+
+    async def _screen_mark(self, session_id: str) -> str:
+        """What an approval was given against: the job and the last line on screen."""
+        info = await self.backend.get_session(session_id)
+        last = [line for line in (await self._tail(session_id)).splitlines() if line.strip()]
+        return f"{info.job}\n{last[-1].rstrip() if last else ''}"
+
+    def _new_call(self, session_id: str) -> None:
+        """Any call other than the approve replay drops a waiting approval request."""
+        if self._approved is None and self.store.request(session_id):
+            self.store.set_request(session_id, None)
 
     async def _type_for_user(self, session_id: str, text: str) -> None:
         await self.backend.send_text(session_id, text)
@@ -281,8 +305,14 @@ class TerminalService:
         """Type a command at the shell prompt and wait until it ends or the timeout passes."""
         info = await self._info(session_id)
         context = self.policy.context_of(info)
+        self._new_call(session_id)
         try:
             await self._enforce(self.policy.check_write(info), "run_command", session_id, command)
+            if self.store.partial(session_id) is not None:
+                raise Blocked(
+                    "text sent with enter=False is still on the command line, and this command would "
+                    "be appended to it; send ctrl-u first"
+                )
             await self._nothing_pending(session_id, info)
             state = await self.backend.prompt_state(session_id)
             # A session without working shell integration can keep reporting a stale
@@ -422,10 +452,19 @@ class TerminalService:
     ) -> dict[str, Any]:
         """Type text into whatever is running in the session (a REPL, a prompt)."""
         info = await self._info(session_id)
+        self._new_call(session_id)
         await self._enforce(self.policy.check_write(info), "send_input", session_id, text)
         await self._nothing_pending(session_id, info)
+        partial = self.store.partial(session_id)
+        if partial == UNKNOWN_LINE:
+            raise Blocked(
+                "the line holds text recalled from history or completed with tab, which the guard "
+                "has not seen; send ctrl-u first"
+            )
+        line = (partial or "") + text
         tail = await self._tail(session_id)
-        decision = self.policy.check_input(text, tail, info)
+        # The guard judges the whole line built so far, so it cannot be assembled in pieces.
+        decision = self.policy.check_input(line, tail, info)
         if not await self._enforce(decision, "send_input", session_id, text, {"enter": enter}):
             self._audit("send_input", session_id, text=text, verdict="typed")
             await self._type_for_user(session_id, text)
@@ -434,6 +473,7 @@ class TerminalService:
                 "status": "awaiting_user",
                 "reason": f"{decision.reason}. The text is typed in the tab '{info.name}' but not sent. " + AWAITING,
             }
+        self.store.set_partial(session_id, None if enter else line)
         start_line = await self.backend.cursor_line(session_id)
         self._audit("send_input", session_id, text=text, verdict="allow")
         await self.backend.send_text(session_id, text + ("\n" if enter else ""))
@@ -452,6 +492,11 @@ class TerminalService:
                 "make the original call first"
             )
         self.store.set_request(session_id, None)
+        if request.get("screen") is not None and request["screen"] != await self._screen_mark(session_id):
+            raise Blocked(
+                "the session changed since this was asked (another prompt or program is on screen); "
+                "make the original call again"
+            )
         self._approved = (session_id, request["action"], text)
         try:
             if request["action"] == "run_command":
@@ -467,17 +512,39 @@ class TerminalService:
         if name not in KEYS:
             raise Blocked(f"unknown key '{key}'; use one of: {', '.join(sorted(KEYS))}")
         info = await self._info(session_id)
+        self._new_call(session_id)
         await self._enforce(self.policy.check_write(info), "send_key", session_id, name)
+        partial = self.store.partial(session_id)
         if name in {"ctrl-c", "ctrl-u"}:
             self.store.set_pending(session_id, None)
+            partial = None
         else:
             await self._nothing_pending(session_id, info)
-        if name in {"enter", "space", "tab"}:
-            # Enter accepts the default answer of a prompt, so it is input.
-            tail = await self._tail(session_id)
-            decision = self.policy.check_input("", tail, info)
+        if name in LINE_EDIT_KEYS and self.policy.at_shell(info):
+            raise Blocked(
+                f"{name} at a shell recalls, completes or edits a command the guard cannot check; "
+                "run the whole command with run_command"
+            )
+        if name in LINE_EDIT_KEYS:
+            # A REPL line edited this way is unknown; a full-screen program has no such line.
+            partial = None if info.alternate_screen else UNKNOWN_LINE
+        elif name == "backspace":
+            partial = partial[:-1] if partial and partial != UNKNOWN_LINE else partial
+        elif name in {"enter", "space"}:
+            # Enter submits the line built so far or accepts a prompt's default answer;
+            # space can do the same in a menu, and at a shell it extends the line.
+            if partial == UNKNOWN_LINE:
+                decision = Decision("confirm", "the line was recalled from history, which the guard has not seen")
+            else:
+                line = (partial or "") + (" " if name == "space" else "")
+                decision = self.policy.check_input(line, await self._tail(session_id), info)
+                if partial and decision.verdict == "confirm":
+                    decision = Decision(decision.verdict, f"{decision.reason}; {name} submits: {partial}")
             if not await self._enforce(decision, "send_key", session_id, name):
                 raise Blocked(f"{decision.reason}; the user has to press {name} in the tab '{info.name}'")
+            at_shell_line = name == "space" and partial != UNKNOWN_LINE and self.policy.at_shell(info)
+            partial = (partial or "") + " " if at_shell_line else None
+        self.store.set_partial(session_id, partial)
         self._audit("send_key", session_id, text=name, verdict="allow")
         await self.backend.send_text(session_id, KEYS[name])
         await asyncio.sleep(self.timing.after_input_s)

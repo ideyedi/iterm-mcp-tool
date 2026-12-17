@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -15,7 +16,8 @@ from typing import Any
 
 from .redact import redact
 
-DEFAULT_STATE_DIR = Path("~/.local/state/iterm-mcp-tool").expanduser()
+# ITERM_MCP_STATE_DIR moves it, for tests that must not touch the real tabs' records.
+DEFAULT_STATE_DIR = Path(os.environ.get("ITERM_MCP_STATE_DIR") or "~/.local/state/iterm-mcp-tool").expanduser()
 # audit.jsonl is renamed to audit.jsonl.1 (older ones shift up) once it passes this size.
 AUDIT_MAX_BYTES = 5 * 1024 * 1024
 AUDIT_KEEP = 3
@@ -58,10 +60,48 @@ class StateStore:
     def title(self, session_id: str) -> str:
         return str(self._load().get(session_id, {}).get("title", ""))
 
-    def set_owned(self, session_id: str, owner: str = "", title: str = "") -> None:
+    def set_owned(
+        self, session_id: str, owner: str = "", title: str = "", holder: dict[str, Any] | None = None
+    ) -> None:
+        """holder: the server process that opened it (pid, start time). Tabs opened by a
+        short-lived process such as the CLI have none and are never tidied away."""
         data = self._load()
-        data.setdefault(session_id, {}).update(owned=True, owner=owner, title=title)
+        record = data.setdefault(session_id, {})
+        record.update(owned=True, owner=owner, title=title)
+        if holder:
+            record["holder"] = holder
         self._save(data)
+
+    def records(self) -> dict[str, dict[str, Any]]:
+        return self._load()
+
+    def set_last_exit(self, session_id: str, code: int | None) -> None:
+        data = self._load()
+        data.setdefault(session_id, {})["last_exit"] = code
+        self._save(data)
+
+    def save_log(self, session_id: str, title: str, lines: list[str]) -> Path:
+        """Keep a closed tab's text: redacted, readable only by the user, expired with the audit log."""
+        logs = self.dir / "logs"
+        logs.mkdir(mode=0o700, exist_ok=True)
+        self._expire_logs(logs)
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", title).strip("-")[:40] or "session"
+        path = logs / f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}-{session_id[:8]}.log"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(redact("\n".join(lines)) + "\n")
+        return path
+
+    def _expire_logs(self, logs: Path) -> None:
+        if self.audit_keep_days <= 0:
+            return
+        cutoff = time.time() - self.audit_keep_days * 86400
+        for file in logs.glob("*.log"):
+            try:
+                if file.stat().st_mtime < cutoff:
+                    file.unlink()
+            except OSError:
+                pass
 
     def pending(self, session_id: str) -> dict[str, Any] | None:
         """Text typed for the user to submit: the line it is on and the text."""

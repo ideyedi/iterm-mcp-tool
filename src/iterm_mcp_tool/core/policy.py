@@ -158,6 +158,10 @@ class Policy:
     audit_max_mb: float = 5
     audit_keep_files: int = 3
     audit_keep_days: int = 30
+    # Tabs this server opened, when it shuts down (the client session ended): "idle_only" closes
+    # those at a prompt with nothing pending, after saving their text to the state logs folder;
+    # "keep_failed" also keeps tabs whose last command failed; "never" leaves them all.
+    close_on_exit: Literal["idle_only", "keep_failed", "never"] = "idle_only"
     # How tabs are marked per client: [looks.<part of the client name>] label, color = [r, g, b], icon.
     looks: dict[str, dict] = field(default_factory=dict)
 

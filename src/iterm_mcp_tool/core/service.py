@@ -15,7 +15,8 @@ from typing import Any, Literal
 
 from .backend import TerminalBackend
 from .look import look_for
-from .models import Blocked, NeedsApproval, RunResult, SessionInfo
+from .holder import alive as holder_alive
+from .models import Blocked, NeedsApproval, RunResult, SessionInfo, SessionNotFound
 from .output import clip, filter_lines, strip_trailing_blank
 from .policy import Decision, Policy
 from .redact import redact
@@ -85,6 +86,9 @@ class TerminalService:
     timing: Timing = field(default_factory=Timing)
     # Name of the calling client. Sessions belong to the client that opened them.
     client: str = ""
+    # The long-lived server process this service runs in (pid, start time), recorded on the
+    # tabs it opens so they can be tidied when it ends. None for short-lived front ends.
+    holder: dict[str, Any] | None = None
     # (session, action, text) an approve call is carrying through the guards right now.
     _approved: tuple[str, str, str] | None = field(default=None, repr=False)
 
@@ -112,7 +116,7 @@ class TerminalService:
 
     async def open_session(self, name: str = "") -> SessionInfo:
         info = await self.backend.create_session(name, look_for(self.client, self.policy.looks))
-        self.store.set_owned(info.session_id, self.client, info.name)
+        self.store.set_owned(info.session_id, self.client, info.name, self.holder)
         info = await self._until_shell_ready(info)
         if self.policy.session_env:
             # The leading space keeps the line out of shell history.
@@ -144,6 +148,63 @@ class TerminalService:
         await self.backend.close_session(session_id)
         self.store.forget(session_id)
         return {"session_id": session_id, "closed": True}
+
+    async def close_finished(self, orphans: bool = False) -> list[dict[str, Any]]:
+        """Close the tabs this server opened whose work is done, keeping their text in a log.
+
+        orphans=False: tabs this process opened (it is shutting down). orphans=True: tabs whose
+        opening server is gone without tidying up. Tabs without a recorded server (the CLI's,
+        or from before this was recorded) are never touched.
+        """
+        if self.policy.close_on_exit == "never":
+            return []
+        closed = []
+        for session_id, record in self.store.records().items():
+            holder = record.get("holder")
+            if not record.get("owned") or not holder:
+                continue
+            if orphans:
+                if holder == self.holder or holder_alive(holder):
+                    continue
+            elif holder != self.holder:
+                continue
+            outcome = await self._close_if_finished(session_id, record)
+            if outcome:
+                closed.append(outcome)
+        return closed
+
+    async def _close_if_finished(self, session_id: str, record: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            info = await self.backend.get_session(session_id)
+        except SessionNotFound:
+            self.store.forget(session_id)
+            return None
+        title = record.get("title") or info.name
+        keep = ""
+        if self._busy(info, await self.backend.prompt_state(session_id)):
+            keep = f"running '{info.job}'"
+        elif record.get("pending") or record.get("request") or record.get("partial") is not None:
+            keep = "text or an approval is waiting"
+        elif self.policy.waiting_for_input(await self._tail(session_id)) and not await self._at_prompt(
+            session_id, info
+        ):
+            keep = "waiting for input"
+        elif self.policy.close_on_exit == "keep_failed" and record.get("last_exit") not in (None, 0):
+            keep = f"last command failed ({record.get('last_exit')})"
+        if keep:
+            self.store.audit("auto_close", session_id, verdict="kept", reason=keep, title=title)
+            return None
+        end = await self.backend.cursor_line(session_id)
+        lines, _ = await self.backend.read_lines(session_id, 0, end)
+        log = self.store.save_log(session_id, title, strip_trailing_blank(lines))
+        await self.backend.close_session(session_id)
+        self.store.forget(session_id)
+        self.store.audit("auto_close", session_id, verdict="closed", title=title, log=str(log))
+        return {"session_id": session_id, "title": title, "log": str(log)}
+
+    async def _at_prompt(self, session_id: str, info: SessionInfo) -> bool:
+        """A shell prompt ending in > or : looks like an input prompt; integration tells them apart."""
+        return info.integrated and await self.backend.prompt_state(session_id) in ("editing", "finished")
 
     async def _until_shell_ready(self, info: SessionInfo) -> SessionInfo:
         """Text typed before the shell starts is echoed raw and garbles the first command."""
@@ -368,6 +429,8 @@ class TerminalService:
             reason = f"still running after {timeout_s:g}s; use wait_for or read_output"
         elif status == "waiting_for_input":
             reason = "the program stopped and appears to be waiting for input"
+        if status == "completed":
+            self.store.set_last_exit(session_id, exit_code)
         return RunResult(status, session_id, exit_code, duration, text, truncated, reason, context)
 
     async def _await_command(

@@ -46,6 +46,8 @@ KEYS = {
 TAIL_LINES = 12
 # How long an action waits for its approve call.
 APPROVAL_TTL_S = 600
+# Longest one tab may take to be checked, saved and closed when tidying.
+TIDY_TAB_S = 3
 # Keys that put text on the line, or move within it, in ways the guard does not follow.
 LINE_EDIT_KEYS = {"up", "down", "left", "right", "tab"}
 # The partial line after such a key.
@@ -168,7 +170,11 @@ class TerminalService:
                     continue
             elif holder != self.holder:
                 continue
-            outcome = await self._close_if_finished(session_id, record)
+            try:
+                outcome = await asyncio.wait_for(self._close_if_finished(session_id, record), TIDY_TAB_S)
+            except Exception as exc:  # one tab must not stop the others
+                self.store.audit("auto_close", session_id, verdict="kept", reason=f"{type(exc).__name__}: {exc}")
+                continue
             if outcome:
                 closed.append(outcome)
         return closed
@@ -181,7 +187,8 @@ class TerminalService:
             return None
         title = record.get("title") or info.name
         keep = ""
-        if self._busy(info, await self.backend.prompt_state(session_id)):
+        if self._busy(info, await self.backend.prompt_state(session_id)) or not self.policy.at_shell(info):
+            # Not the local shell (ssh, a REPL) even if a remote prompt looks idle.
             keep = f"running '{info.job}'"
         elif record.get("pending") or record.get("request") or record.get("partial") is not None:
             keep = "text or an approval is waiting"

@@ -10,7 +10,13 @@ def _started(pid: int) -> str:
     """The process's start time as ps reports it; "" when there is no such process."""
     try:
         out = subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=False
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            # Fixed, so servers started from shells with other locales or time zones agree.
+            env={**os.environ, "LC_ALL": "C", "LANG": "C", "TZ": "UTC"},
         )
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -26,7 +32,7 @@ def alive(holder: dict[str, object]) -> bool:
     """True while that very process runs. A reused pid has another start time.
     When the start time cannot be read the process is taken as alive."""
     pid = holder.get("pid")
-    if not isinstance(pid, int):
+    if not isinstance(pid, int) or not holder.get("started"):
         return True
     started = _started(pid)
     if not started:

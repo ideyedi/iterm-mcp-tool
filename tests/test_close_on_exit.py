@@ -28,7 +28,7 @@ async def test_an_idle_tab_closes_when_its_server_ends_and_its_text_is_kept(tmp_
 
 
 async def test_busy_waiting_or_pending_tabs_stay_open(tmp_path):
-    for setup in ("running", "pending", "prompt"):
+    for setup in ("running", "pending", "prompt", "ssh"):
         backend = FakeBackend()
         svc, backend = make(tmp_path / setup, backend, owned=False)
         svc.holder = ME
@@ -37,9 +37,11 @@ async def test_busy_waiting_or_pending_tabs_stay_open(tmp_path):
             backend.info.job, backend.state = "terraform", "running"
         elif setup == "pending":
             svc.store.set_pending("s1", {"line": 1, "text": "x"})
-        else:
+        elif setup == "prompt":
             backend.info.job, backend.state = "terraform", "running"
             backend.lines.append("Enter a value: ")
+        else:  # a remote host with shell integration reports an idle prompt
+            backend.info.job, backend.state = "ssh", "editing"
         assert await svc.close_finished() == [] and not getattr(backend, "closed", False), setup
 
 
@@ -91,3 +93,31 @@ def test_a_reused_pid_is_not_the_same_process():
     me = holder.current()
     assert holder.alive(me)
     assert not holder.alive({"pid": me["pid"], "started": "Thu Jan  1 00:00:00 1970"})
+
+
+def test_start_times_are_read_the_same_whatever_the_locale(monkeypatch):
+    me = holder.current()
+    monkeypatch.setenv("LC_ALL", "ko_KR.UTF-8")
+    monkeypatch.setenv("TZ", "Asia/Seoul")
+    assert holder.alive(me)
+
+
+def test_a_holder_without_a_start_time_counts_as_alive():
+    assert holder.alive({"pid": 999999, "started": ""})
+
+
+async def test_one_failing_tab_does_not_stop_the_others(tmp_path):
+    svc, backend = make(tmp_path, owned=False)
+    svc.holder = ME
+    owned_by(svc, ME)
+    svc.store.set_owned("broken", "claude-code", "x", ME)
+
+    real = backend.get_session
+
+    async def get_session(session_id):
+        if session_id == "broken":
+            raise RuntimeError("boom")
+        return await real(session_id)
+
+    backend.get_session = get_session
+    assert [c["session_id"] for c in await svc.close_finished()] == ["s1"]

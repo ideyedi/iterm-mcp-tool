@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+import signal
+import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import Any, Literal
+
+import anyio
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp_types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from . import build_service
-from .core import NeedsApproval, RunResult, TerminalError, TerminalService
+from .core import NeedsApproval, RunResult, TerminalError, TerminalService, holder
 
 INSTRUCTIONS = """\
-Controls iTerm2 sessions by id. Call open_session once and run commands there, and close_session when the work is done; sessions the \
-user opened are read-only. run_command waits for the command to end and returns its exit code \
+Controls iTerm2 sessions by id. Call open_session once per task and run commands there; sessions the \
+user opened are read-only. Leave finished tabs open for the user to look at: when this client session ends, tabs \
+it opened that sit idle at a prompt are closed and their text is saved. Use close_session when the user asks. run_command waits for the command to end and returns its exit code \
 and output. When it returns status 'running', call wait_for; when 'waiting_for_input', read the \
 prompt and decide with the user; when 'needs_approval', call approve with the same session_id and text, which the app \
 shows to the user; when 'awaiting_user', the text is typed but not sent, so ask the user to press \
@@ -22,7 +31,46 @@ Enter in that tab and then call wait_for. A 'blocked' result is final: tell the 
 and why, and do not retry it another way. Deleting files (rm) is always refused. Secrets are the user's to type; state-changing \
 commands and answers to approval prompts go through only with the user's confirmation."""
 
-server = MCPServer("iterm-mcp-tool", version="0.1.0", instructions=INSTRUCTIONS)
+# Tabs still open when the client session ends are tidied: idle ones close, their text is kept.
+EXIT_CLEANUP_S = 8
+SWEEP_DELAY_S = 2
+
+
+async def _tidy(orphans: bool) -> None:
+    try:
+        await asyncio.wait_for(service().close_finished(orphans=orphans), EXIT_CLEANUP_S)
+    except Exception:  # iTerm2 not running, or slow: the next start sweeps what is left
+        pass
+
+
+@asynccontextmanager
+async def _lifespan(_server: Any) -> AsyncIterator[None]:
+    service().holder = holder.current()
+    # A client that stops the server with SIGTERM would otherwise skip the cleanup below.
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, lambda: asyncio.ensure_future(_stop()))
+    # Tabs left by a server that died without tidying (the app was force-quit).
+    sweep = asyncio.create_task(_sweep_later())
+    try:
+        yield
+    finally:
+        sweep.cancel()
+        with anyio.CancelScope(shield=True):
+            await _tidy(orphans=False)
+
+
+async def _stop() -> None:
+    await _tidy(orphans=False)
+    # The thread reading stdin would keep the process alive, so leave at once.
+    sys.stdout.flush()
+    os._exit(0)
+
+
+async def _sweep_later() -> None:
+    await asyncio.sleep(SWEEP_DELAY_S)
+    await _tidy(orphans=True)
+
+
+server = MCPServer("iterm-mcp-tool", version="0.1.0", instructions=INSTRUCTIONS, lifespan=_lifespan)
 
 _request: ContextVar[Context | None] = ContextVar("request", default=None)
 _service: TerminalService | None = None
